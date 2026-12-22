@@ -11,7 +11,10 @@
     "audio_out_device": "7: Speakers (USB Audio and HID)",
     "monitor_volume": 50,
     "monitor_mute_tx": false,
-    "monitor_auto_start": true
+    "monitor_auto_start": true,
+    "qrz_auto_upload": true,
+    "jtsync_mode": "auto",
+    "varac_log_since": "20261222183410"
   },
   "station": {
     "callsign": "PA7RW",
