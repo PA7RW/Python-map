@@ -1,20 +1,66 @@
 {
   "settings": {
-    "com_port": "COM4",
-    "baudrate": "115200",
-    "civ_address": "B6",
-    "max_swr": 2.8,
     "auto_connect": true,
     "auto_scope": true,
     "default_wf_source": "Radio RF Scope (CI-V)",
-    "audio_in_device": "1: Microphone (USB Audio Device)",
     "audio_out_device": "7: Speakers (USB Audio and HID)",
     "monitor_volume": 50,
     "monitor_mute_tx": false,
     "monitor_auto_start": true,
     "qrz_auto_upload": true,
     "jtsync_mode": "auto",
-    "varac_log_since": "20261222183410"
+    "varac_log_since": "20261222183410",
+    "com_port": "COM4",
+    "baudrate": "115200",
+    "civ_address": "B6",
+    "max_swr": 2.8,
+    "audio_in_device": "1: Microphone (USB Audio Device)",
+    "radio_model": "IC-7300mk2",
+    "has_tuner": true,
+    "radio_audio_out": "",
+    "fsk_port": "COM3",
+    "radios": {
+      "IC-7300mk2": {
+        "com_port": "COM4",
+        "baudrate": "115200",
+        "civ_address": "B6",
+        "max_swr": 2.8,
+        "audio_in_device": "1: Microphone (USB Audio Device)",
+        "radio_audio_out": "",
+        "fsk_port": "COM3",
+        "has_tuner": true
+      },
+      "IC-7300": {
+        "com_port": "",
+        "baudrate": "115200",
+        "civ_address": "94",
+        "max_swr": 2.8,
+        "has_tuner": true,
+        "audio_in_device": "",
+        "radio_audio_out": "",
+        "fsk_port": ""
+      },
+      "IC-9700": {
+        "com_port": "COM5",
+        "baudrate": "19200",
+        "civ_address": "A2",
+        "max_swr": 2.8,
+        "has_tuner": false,
+        "audio_in_device": "",
+        "radio_audio_out": "",
+        "fsk_port": ""
+      },
+      "IC-705": {
+        "com_port": "",
+        "baudrate": "115200",
+        "civ_address": "A4",
+        "max_swr": 2.8,
+        "has_tuner": false,
+        "audio_in_device": "",
+        "radio_audio_out": "",
+        "fsk_port": ""
+      }
+    }
   },
   "station": {
     "callsign": "PA7RW",
