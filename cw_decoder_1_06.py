@@ -519,7 +519,14 @@ class CWTerminalWindow:
 
         except Exception as e:
             self.is_decoding = False
-            self.win.after(0, lambda: messagebox.showerror("Audiofout", str(e)))
+            self.win.after(0, self.handle_decode_error, str(e))
+
+    def handle_decode_error(self, err_msg):
+        if not self.win.winfo_exists():
+            return
+        self.is_decoding = False
+        self.btn_decode.config(text="Start Decoder", bg="#28a745")
+        messagebox.showerror("Audiofout", err_msg, parent=self.win)
 
     def update_pitch_ui(self, peak_freq, offset):
         if not self.win.winfo_exists():

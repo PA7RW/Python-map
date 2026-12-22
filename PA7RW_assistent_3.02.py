@@ -1,0 +1,1403 @@
+import tkinter as tk
+from tkinter import ttk, messagebox
+import numpy as np
+import sounddevice as sd
+import serial
+import time
+import threading
+import queue
+from collections import deque
+import json
+import os
+import sys
+from cw_decoder_1_06 import CWTerminalWindow
+from rtty_terminal_1_00 import RTTYTerminalWindow
+from waterfall_1_00 import WaterfallPanel
+
+IC7300mk2_ADDRESS = 0xB6
+CONTROLLER_ADDRESS = 0xE0
+MAX_SWR = 2.8
+
+
+def get_base_dir():
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+DEFAULT_CONFIG = {
+    "settings": {
+        "com_port": "COM4",
+        "baudrate": "115200",
+        "civ_address": "B6",
+        "max_swr": 2.8,
+        "auto_connect": True,
+        "auto_scope": True,
+        "default_wf_source": "Radio RF Scope (CI-V)",
+        "audio_in_device": "",
+        "audio_out_device": "",
+        "monitor_volume": 70,
+        "monitor_mute_tx": True,
+        "monitor_auto_start": False,
+    },
+    "station": {
+        "callsign": "PA7RW",
+        "operator": "Rob",
+        "qth": "Heerhugowaard",
+        "grid": "",
+        "cq_zone": "14",
+        "itu_zone": "27",
+        "rig": "Icom IC-7300mk2",
+    },
+}
+
+MODES = {
+    "LSB":   b'\x00\x01',
+    "USB":   b'\x01\x01',
+    "AM":    b'\x02\x01',
+    "CW":    b'\x03\x01',
+    "RTTY":  b'\x04\x01',
+    "FM":    b'\x05\x01',
+    "LSB-D": b'\x00\x01',
+    "USB-D": b'\x01\x01',
+}
+
+REVERSE_MODES = {
+    0x00: "LSB",
+    0x01: "USB",
+    0x02: "AM",
+    0x03: "CW",
+    0x04: "RTTY",
+    0x05: "FM",
+    0x07: "CW-R",
+    0x08: "RTTY-R",
+}
+
+
+class IC7300mk2ControlApp:
+    def __init__(self, root):
+        self.root = root
+        self.config_path = os.path.join(get_base_dir(), "pa7rw_config.json")
+        self.config_data = self.load_config()
+        self.radio_address = self.parse_civ_hex(self.config_data["settings"].get("civ_address", "B6"), IC7300mk2_ADDRESS)
+        self.max_swr = float(self.config_data["settings"].get("max_swr", MAX_SWR))
+
+        self.com_port = self.config_data["settings"].get("com_port", "COM4")
+        self.baudrate = str(self.config_data["settings"].get("baudrate", "115200"))
+
+        self.ser = None
+        self.ser_lock = threading.Lock()
+        self.cmd_lock = threading.Lock()
+        self.civ_resp_queue = queue.Queue(maxsize=64)
+
+        # Achtergrondthreads mogen Tkinter niet aanraken: zij zetten hun werk in deze wachtrijen,
+        # en de hoofdthread voert het uit in process_ui_queue().
+        self.ui_queue = queue.SimpleQueue()
+        self.scope_frames = deque(maxlen=512)
+        # Per verbinding een eigen stop-event, zodat threads van een oude verbinding altijd eindigen
+        self.conn_stop = threading.Event()
+        self.tx_started = threading.Event()
+        # Volgorde bij gebruik van beide locks: altijd eerst swr_lock, dan pas cmd_lock
+        self.swr_lock = threading.RLock()
+
+        self.is_connected = False
+        self.manual_tx_active = False
+        self.tx_led_state = None
+        self.is_tx_active = False
+        self.monitor_running = False
+        self.monitor_thread = None
+        self.monitor_stop_event = None
+        self.monitor_volume = int(self.config_data["settings"].get("monitor_volume", 70))
+        self.monitor_mute_tx = bool(self.config_data["settings"].get("monitor_mute_tx", True))
+        self.swr_tripped = False
+        self.tripped_swr_val = 0.0
+        self.current_swr_val = 1.00
+        self.has_measured_swr = False
+        self.saved_rf_power_bcd = b'\x01\x28'
+        self.user_dragging_slider = False
+        self.current_freq_hz = 7074000
+        self.vfo_step = 100
+        self.vfo_angle = 0.0
+
+        self.create_menu()
+        self.create_widgets()
+        self.apply_config_to_ui()
+        self.update_window_title()
+        self.root.update_idletasks()
+        win_w = max(545, self.root.winfo_reqwidth())
+        win_h = self.root.winfo_reqheight()
+        self.root.geometry(f"{win_w}x{win_h}")
+        self.root.resizable(False, False)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_app_close)
+        self.root.after(20, self.process_ui_queue)
+        # Verbind automatisch met de radio bij opstarten na 200 ms indien ingeschakeld
+        if self.config_data["settings"].get("auto_connect", True):
+            self.root.after(200, self.auto_connect)
+        if self.config_data["settings"].get("monitor_auto_start", False):
+            self.root.after(400, self.start_audio_monitor)
+
+    # --- Doorgeefluik van achtergrondthreads naar de hoofdthread ---
+    def post_ui(self, func, *args):
+        self.ui_queue.put((func, args))
+
+    def process_ui_queue(self):
+        # Eerst opnieuw inplannen: een open meldingsvenster mag de verwerking niet stilzetten
+        self.root.after(20, self.process_ui_queue)
+        for _ in range(len(self.scope_frames)):
+            try:
+                frame = self.scope_frames.popleft()
+            except IndexError:
+                break
+            self.wf_panel.handle_civ_scope_frame(frame)
+        for _ in range(self.ui_queue.qsize()):
+            try:
+                func, args = self.ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            func(*args)
+
+    def parse_civ_hex(self, hex_str, fallback):
+        try:
+            val = int(str(hex_str).strip().replace("0x", "").replace("0X", ""), 16)
+            if 0x01 <= val <= 0xDF:
+                return val
+        except ValueError:
+            pass
+        return fallback
+
+    def load_config(self):
+        cfg = {
+            "settings": dict(DEFAULT_CONFIG["settings"]),
+            "station": dict(DEFAULT_CONFIG["station"]),
+        }
+        if os.path.exists(self.config_path):
+            try:
+                with open(self.config_path, "r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    if isinstance(loaded.get("settings"), dict):
+                        cfg["settings"].update(loaded["settings"])
+                    if isinstance(loaded.get("station"), dict):
+                        cfg["station"].update(loaded["station"])
+            except Exception:
+                pass
+        return cfg
+
+    def save_config(self):
+        with open(self.config_path, "w", encoding="utf-8") as f:
+            json.dump(self.config_data, f, indent=2)
+
+    def update_window_title(self):
+        call = self.config_data["station"].get("callsign", "PA7RW").strip() or "PA7RW"
+        rig = self.config_data["station"].get("rig", "Icom IC-7300mk2").strip() or "Icom IC-7300mk2"
+        conn_txt = f"{self.com_port}: Verbonden" if getattr(self, "is_connected", False) else f"{self.com_port}: Niet verbonden"
+        self.root.title(f"PA7RWAssist 3.02 - {call} ({rig}) | {conn_txt}")
+
+    def create_menu(self):
+        self.menubar = tk.Menu(self.root)
+        self.file_menu = tk.Menu(self.menubar, tearoff=0)
+        self.file_menu.add_command(label="Verbinden", command=self.toggle_connection)
+        self.file_menu.add_separator()
+        self.file_menu.add_command(label="CW Decoder", command=self.open_cw_terminal)
+        self.file_menu.add_command(label="RTTY Decoder", command=self.open_rtty_terminal)
+        self.file_menu.add_separator()
+        self.file_menu.add_command(label="Settings", command=self.open_settings_dialog)
+        self.file_menu.add_command(label="Station Setup", command=self.open_station_setup_dialog)
+        self.file_menu.add_separator()
+        self.file_menu.add_command(label="Exit", command=self.on_app_close)
+        self.menubar.add_cascade(label="File", menu=self.file_menu)
+        self.root.config(menu=self.menubar)
+
+    def apply_config_to_ui(self):
+        s = self.config_data["settings"]
+        self.com_port = s.get("com_port", "COM4")
+        self.baudrate = str(s.get("baudrate", "115200"))
+        self.radio_address = self.parse_civ_hex(s.get("civ_address", "B6"), IC7300mk2_ADDRESS)
+        self.max_swr = float(s.get("max_swr", MAX_SWR))
+        self.monitor_mute_tx = bool(s.get("monitor_mute_tx", True))
+        if hasattr(self, "mon_vol_var"):
+            vol = max(0, min(100, int(s.get("monitor_volume", 70))))
+            self.monitor_volume = vol
+            self.mon_vol_var.set(vol)
+            self.lbl_mon_vol.config(text=f"{vol}%")
+        if hasattr(self, "tuner_frame"):
+            self.tuner_frame.config(text=f" Transmit (Afstemmen) & Autotuner & SWR (Max {self.max_swr:.1f}) ")
+        if hasattr(self, "wf_panel"):
+            src = s.get("default_wf_source", "Radio RF Scope (CI-V)")
+            if src in ("Radio RF Scope (CI-V)", "Audio RX (USB)") and self.wf_panel.source_var.get() != src:
+                self.wf_panel.source_var.set(src)
+                self.wf_panel.on_source_change()
+        self.update_window_title()
+
+    def list_audio_devices(self):
+        try:
+            devices = sd.query_devices()
+        except Exception:
+            return [], []
+        in_devs, out_devs = [], []
+        for idx, dev in enumerate(devices):
+            if dev.get("hostapi") != 0:
+                continue
+            naam = dev["name"]
+            naam_laag = naam.lower()
+            if any(ign in naam_laag for ign in ["geluidstoewijzing", "primair", "primary", "display audio", "hd audio driver"]):
+                continue
+            label = f"{idx}: {naam}"
+            if dev["max_input_channels"] > 0:
+                in_devs.append(label)
+            if dev["max_output_channels"] > 0:
+                out_devs.append(label)
+        return in_devs, out_devs
+
+    def open_settings_dialog(self):
+        if hasattr(self, "settings_dlg") and self.settings_dlg.winfo_exists():
+            self.settings_dlg.lift()
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Settings - PA7RWAssist 3.02")
+        dlg.geometry("480x440")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        self.settings_dlg = dlg
+
+        s = self.config_data["settings"]
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(frm, text="Standaard COM-poort:").grid(row=0, column=0, sticky="w", pady=4)
+        port_var = tk.StringVar(value=s.get("com_port", "COM4"))
+        ttk.Entry(frm, textvariable=port_var, width=14).grid(row=0, column=1, sticky="w", padx=8)
+
+        ttk.Label(frm, text="Standaard Baudrate:").grid(row=1, column=0, sticky="w", pady=4)
+        baud_var = tk.StringVar(value=str(s.get("baudrate", "115200")))
+        ttk.Combobox(
+            frm, textvariable=baud_var,
+            values=["4800", "9600", "19200", "38400", "115200"],
+            width=12, state="readonly"
+        ).grid(row=1, column=1, sticky="w", padx=8)
+
+        ttk.Label(frm, text="CI-V Radio Adres (hex):").grid(row=2, column=0, sticky="w", pady=4)
+        civ_var = tk.StringVar(value=s.get("civ_address", "B6"))
+        ttk.Entry(frm, textvariable=civ_var, width=14).grid(row=2, column=1, sticky="w", padx=8)
+
+        ttk.Label(frm, text="Max SWR Beveiliging:").grid(row=3, column=0, sticky="w", pady=4)
+        swr_var = tk.StringVar(value=str(s.get("max_swr", 2.8)))
+        ttk.Entry(frm, textvariable=swr_var, width=14).grid(row=3, column=1, sticky="w", padx=8)
+
+        ttk.Label(frm, text="Standaard Waterfall Bron:").grid(row=4, column=0, sticky="w", pady=4)
+        wf_src_var = tk.StringVar(value=s.get("default_wf_source", "Radio RF Scope (CI-V)"))
+        ttk.Combobox(
+            frm, textvariable=wf_src_var,
+            values=["Radio RF Scope (CI-V)", "Audio RX (USB)"],
+            width=26, state="readonly"
+        ).grid(row=4, column=1, sticky="w", padx=8)
+
+        in_devs, out_devs = self.list_audio_devices()
+        in_choices = ["Auto (USB Audio)"] + in_devs
+        out_choices = ["Standaard Windows Speaker"] + out_devs
+
+        ttk.Label(frm, text="Audio RX Ingang (Monitor):").grid(row=5, column=0, sticky="w", pady=4)
+        cur_in = s.get("audio_in_device", "") or "Auto (USB Audio)"
+        if cur_in not in in_choices:
+            in_choices.append(cur_in)
+        audio_in_var = tk.StringVar(value=cur_in)
+        ttk.Combobox(frm, textvariable=audio_in_var, values=in_choices, width=28, state="readonly").grid(
+            row=5, column=1, sticky="w", padx=8
+        )
+
+        ttk.Label(frm, text="Speaker Uitgang (Monitor):").grid(row=6, column=0, sticky="w", pady=4)
+        cur_out = s.get("audio_out_device", "") or "Standaard Windows Speaker"
+        if cur_out not in out_choices:
+            out_choices.append(cur_out)
+        audio_out_var = tk.StringVar(value=cur_out)
+        ttk.Combobox(frm, textvariable=audio_out_var, values=out_choices, width=28, state="readonly").grid(
+            row=6, column=1, sticky="w", padx=8
+        )
+
+        auto_conn_var = tk.BooleanVar(value=bool(s.get("auto_connect", True)))
+        ttk.Checkbutton(frm, text="Automatisch verbinden bij opstarten", variable=auto_conn_var).grid(
+            row=7, column=0, columnspan=2, sticky="w", pady=(8, 2)
+        )
+
+        auto_scope_var = tk.BooleanVar(value=bool(s.get("auto_scope", True)))
+        ttk.Checkbutton(frm, text="RF Scope automatisch activeren bij verbinden", variable=auto_scope_var).grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=2
+        )
+
+        mute_tx_var = tk.BooleanVar(value=bool(s.get("monitor_mute_tx", True)))
+        ttk.Checkbutton(frm, text="Audio Monitor automatisch dempen tijdens TX", variable=mute_tx_var).grid(
+            row=9, column=0, columnspan=2, sticky="w", pady=2
+        )
+
+        auto_mon_var = tk.BooleanVar(value=bool(s.get("monitor_auto_start", False)))
+        ttk.Checkbutton(frm, text="Audio Monitor automatisch starten bij opstarten", variable=auto_mon_var).grid(
+            row=10, column=0, columnspan=2, sticky="w", pady=2
+        )
+
+        btn_row = ttk.Frame(frm)
+        btn_row.grid(row=11, column=0, columnspan=2, pady=(14, 0), sticky="e")
+
+        def save_settings():
+            try:
+                max_swr_val = float(swr_var.get().replace(",", "."))
+                if max_swr_val < 1.2 or max_swr_val > 10.0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showwarning("Ongeldige SWR", "Voer een geldige Max SWR in tussen 1.2 en 10.0.", parent=dlg)
+                return
+
+            civ_clean = civ_var.get().strip().upper().replace("0X", "")
+            if self.parse_civ_hex(civ_clean, None) is None:
+                messagebox.showwarning("Ongeldig adres", "Voer een geldig CI-V hex-adres in (bijv. B6 of 94).", parent=dlg)
+                return
+
+            new_in = "" if audio_in_var.get() == "Auto (USB Audio)" else audio_in_var.get()
+            new_out = "" if audio_out_var.get() == "Standaard Windows Speaker" else audio_out_var.get()
+            old_in = s.get("audio_in_device", "")
+            old_out = s.get("audio_out_device", "")
+
+            self.config_data["settings"] = {
+                "com_port": port_var.get().strip() or "COM4",
+                "baudrate": baud_var.get(),
+                "civ_address": civ_clean,
+                "max_swr": round(max_swr_val, 2),
+                "auto_connect": bool(auto_conn_var.get()),
+                "auto_scope": bool(auto_scope_var.get()),
+                "default_wf_source": wf_src_var.get(),
+                "audio_in_device": new_in,
+                "audio_out_device": new_out,
+                "monitor_volume": int(self.monitor_volume),
+                "monitor_mute_tx": bool(mute_tx_var.get()),
+                "monitor_auto_start": bool(auto_mon_var.get()),
+            }
+            self.save_config()
+            self.apply_config_to_ui()
+            if self.monitor_running and (new_in != old_in or new_out != old_out):
+                self.stop_audio_monitor()
+                self.root.after(150, self.start_audio_monitor)
+            dlg.destroy()
+
+        ttk.Button(btn_row, text="Annuleren", command=dlg.destroy).pack(side="left", padx=4)
+        ttk.Button(btn_row, text="Opslaan", command=save_settings).pack(side="left", padx=4)
+
+    def open_station_setup_dialog(self):
+        if hasattr(self, "station_dlg") and self.station_dlg.winfo_exists():
+            self.station_dlg.lift()
+            return
+
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Station Setup - PA7RWAssist 3.02")
+        dlg.geometry("420x320")
+        dlg.resizable(False, False)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        self.station_dlg = dlg
+
+        st = self.config_data["station"]
+        frm = ttk.Frame(dlg, padding=12)
+        frm.pack(fill="both", expand=True)
+
+        fields = [
+            ("Roepletters (Callsign):", "callsign", st.get("callsign", "PA7RW")),
+            ("Naam Operator:", "operator", st.get("operator", "Rob")),
+            ("QTH (Plaats):", "qth", st.get("qth", "Heerhugowaard")),
+            ("Grid Locator:", "grid", st.get("grid", "")),
+            ("CQ Zone:", "cq_zone", st.get("cq_zone", "14")),
+            ("ITU Zone:", "itu_zone", st.get("itu_zone", "27")),
+            ("Transceiver / Rig:", "rig", st.get("rig", "Icom IC-7300mk2")),
+        ]
+        vars_map = {}
+        for row_idx, (label, key, default_val) in enumerate(fields):
+            ttk.Label(frm, text=label).grid(row=row_idx, column=0, sticky="w", pady=4)
+            v = tk.StringVar(value=default_val)
+            ttk.Entry(frm, textvariable=v, width=26).grid(row=row_idx, column=1, sticky="ew", padx=8)
+            vars_map[key] = v
+        frm.columnconfigure(1, weight=1)
+
+        btn_row = ttk.Frame(frm)
+        btn_row.grid(row=len(fields), column=0, columnspan=2, pady=(16, 0), sticky="e")
+
+        def save_station():
+            self.config_data["station"] = {
+                "callsign": vars_map["callsign"].get().strip().upper() or "PA7RW",
+                "operator": vars_map["operator"].get().strip(),
+                "qth": vars_map["qth"].get().strip(),
+                "grid": vars_map["grid"].get().strip().upper(),
+                "cq_zone": vars_map["cq_zone"].get().strip(),
+                "itu_zone": vars_map["itu_zone"].get().strip(),
+                "rig": vars_map["rig"].get().strip() or "Icom IC-7300mk2",
+            }
+            self.save_config()
+            self.update_window_title()
+            dlg.destroy()
+
+        ttk.Button(btn_row, text="Annuleren", command=dlg.destroy).pack(side="left", padx=4)
+        ttk.Button(btn_row, text="Opslaan", command=save_station).pack(side="left", padx=4)
+
+    def auto_connect(self):
+        if not self.is_connected:
+            self.toggle_connection()
+
+    def create_widgets(self):
+        main_panel = ttk.Frame(self.root)
+        main_panel.pack(fill="both", expand=True, padx=8, pady=3)
+
+        # --- Frequentie Paneel ---
+        freq_frame = ttk.LabelFrame(main_panel, text=" Frequentie (Hz) ", padding=4)
+        freq_frame.pack(fill="x", pady=2)
+
+        freq_top_row = ttk.Frame(freq_frame)
+        freq_top_row.pack(fill="x", pady=1)
+
+        self.lbl_current_freq = ttk.Label(freq_top_row, text="00.000.000 Hz", font=("Arial", 14, "bold"))
+        self.lbl_current_freq.pack(side="left", padx=4)
+
+        tx_led_frame = ttk.Frame(freq_top_row)
+        tx_led_frame.pack(side="left", padx=(10, 4))
+
+        self.tx_led_canvas = tk.Canvas(tx_led_frame, width=22, height=22, highlightthickness=0)
+        self.tx_led_canvas.pack(side="left")
+
+        self.lbl_tx_led = ttk.Label(tx_led_frame, text="RX", font=("Arial", 9, "bold"), foreground="gray")
+        self.lbl_tx_led.pack(side="left", padx=(3, 0))
+        self.set_tx_indicator("offline")
+
+        btn_set_freq = ttk.Button(freq_top_row, text="Instellen", command=self.set_frequency)
+        btn_set_freq.pack(side="right", padx=4)
+
+        self.freq_entry = ttk.Entry(freq_top_row, width=12)
+        self.freq_entry.pack(side="right", padx=4)
+        self.freq_entry.insert(0, "7074000")
+
+        # --- Live S-Meter (RX) ---
+        smeter_frame = ttk.Frame(freq_frame)
+        smeter_frame.pack(fill="x", pady=(2, 0))
+
+        self.lbl_smeter = ttk.Label(smeter_frame, text="S-Meter: S0", font=("Arial", 9, "bold"), width=18)
+        self.lbl_smeter.pack(side="left", padx=4)
+
+        self.smeter_bar = ttk.Progressbar(smeter_frame, orient="horizontal", mode="determinate", maximum=241, value=0)
+        self.smeter_bar.pack(side="right", fill="x", expand=True, padx=4)
+
+        # --- VFO Draaiknop & Stapgrootte ---
+        vfo_frame = ttk.Frame(freq_frame)
+        vfo_frame.pack(fill="x", pady=(3, 1))
+
+        self.vfo_canvas = tk.Canvas(vfo_frame, width=60, height=60, highlightthickness=0)
+        self.vfo_canvas.pack(side="left", padx=6)
+        self.draw_vfo_knob()
+
+        self.vfo_canvas.bind("<MouseWheel>", self.on_vfo_wheel)
+        self.vfo_canvas.bind("<B1-Motion>", self.on_vfo_drag)
+        self.lbl_current_freq.bind("<MouseWheel>", self.on_vfo_wheel)
+        step_box = ttk.Frame(vfo_frame)
+        step_box.pack(side="left", fill="both", expand=True, padx=4)
+
+        self.lbl_vfo_step = ttk.Label(step_box, text="VFO Stap: 100 Hz (Scroll of sleep knop)", font=("Arial", 9, "bold"))
+        self.lbl_vfo_step.pack(anchor="w", pady=(0, 2))
+
+        step_btn_row = ttk.Frame(step_box)
+        step_btn_row.pack(fill="x")
+        for s_label, s_val in [("10 Hz", 10), ("100 Hz", 100), ("1 kHz", 1000), ("5 kHz", 5000)]:
+            ttk.Button(
+                step_btn_row,
+                text=s_label,
+                width=6,
+                command=lambda v=s_val, lbl=s_label: self.set_vfo_step(v, lbl)
+            ).pack(side="left", expand=True, fill="x", padx=2)
+
+        # --- Modus Paneel (1 rij van 8 knoppen; decoders staan in File) ---
+        mode_frame = ttk.LabelFrame(main_panel, text=" Modus ", padding=4)
+        mode_frame.pack(fill="x", pady=2)
+
+        mode_top = ttk.Frame(mode_frame)
+        mode_top.pack(fill="x")
+        self.lbl_current_mode = ttk.Label(mode_top, text="Huidige modus: ONBEKEND", font=("Arial", 9, "italic"))
+        self.lbl_current_mode.pack(pady=(0, 2))
+
+        btn_buttons_frame = ttk.Frame(mode_frame)
+        btn_buttons_frame.pack(fill="x", pady=1)
+
+        modes_list = ["LSB", "USB", "CW", "RTTY", "LSB-D", "USB-D", "AM", "FM"]
+        for kolom, m in enumerate(modes_list):
+            btn = ttk.Button(btn_buttons_frame, text=m, width=6, command=lambda mode=m: self.set_mode(mode))
+            btn.grid(row=0, column=kolom, padx=1, pady=1, sticky="ew")
+            btn_buttons_frame.columnconfigure(kolom, weight=1)
+
+        # --- Snelle Band-knoppen Paneel (1 rij van 10 knoppen) ---
+        band_frame = ttk.LabelFrame(main_panel, text=" Snelle Bandkeuze ", padding=4)
+        band_frame.pack(fill="x", pady=2)
+
+        band_btn_frame = ttk.Frame(band_frame)
+        band_btn_frame.pack(fill="x")
+
+        banden_lijst = [
+            ("160m", 1840000), ("80m", 3573000), ("60m", 5357000), ("40m", 7074000), ("30m", 10136000),
+            ("20m", 14074000), ("17m", 18100000), ("15m", 21074000), ("12m", 24915000), ("10m", 28074000),
+        ]
+        for kolom, (naam, freq) in enumerate(banden_lijst):
+            btn = ttk.Button(
+                band_btn_frame,
+                text=naam,
+                width=4,
+                command=lambda f=freq: self.select_band(f)
+            )
+            btn.grid(row=0, column=kolom, padx=1, pady=1, sticky="ew")
+            band_btn_frame.columnconfigure(kolom, weight=1)
+
+        # --- RF Power & Audio Monitor naast elkaar ---
+        pwr_mon_row = ttk.Frame(main_panel)
+        pwr_mon_row.pack(fill="x", pady=2)
+
+        pwr_frame = ttk.LabelFrame(pwr_mon_row, text=" RF Zendvermogen ", padding=4)
+        pwr_frame.pack(side="left", fill="both", expand=True, padx=(0, 3))
+
+        pwr_row = ttk.Frame(pwr_frame)
+        pwr_row.pack(fill="x")
+
+        self.pwr_var = tk.IntVar(value=50)
+        self.pwr_slider = ttk.Scale(
+            pwr_row,
+            from_=0,
+            to=100,
+            orient="horizontal",
+            variable=self.pwr_var,
+            command=self.on_slider_move
+        )
+        self.pwr_slider.pack(side="left", fill="x", expand=True, padx=4)
+        self.pwr_slider.bind("<ButtonPress-1>", lambda e: setattr(self, "user_dragging_slider", True))
+        self.pwr_slider.bind("<ButtonRelease-1>", self.on_slider_release)
+
+        self.lbl_pwr_val = ttk.Label(pwr_row, text="50%", font=("Arial", 10, "bold"), width=5)
+        self.lbl_pwr_val.pack(side="right", padx=2)
+
+        mon_frame = ttk.LabelFrame(pwr_mon_row, text=" Audio Monitor (RX -> Speaker) ", padding=4)
+        mon_frame.pack(side="left", fill="both", expand=True, padx=(3, 0))
+
+        mon_row = ttk.Frame(mon_frame)
+        mon_row.pack(fill="x")
+
+        self.btn_monitor = tk.Button(
+            mon_row,
+            text="Monitor: UIT",
+            font=("Arial", 8, "bold"),
+            bg="SystemButtonFace",
+            fg="black",
+            width=11,
+            command=self.toggle_audio_monitor
+        )
+        self.btn_monitor.pack(side="left", padx=(2, 4))
+
+        self.mon_vol_var = tk.IntVar(value=self.monitor_volume)
+        self.mon_slider = ttk.Scale(
+            mon_row,
+            from_=0,
+            to=100,
+            orient="horizontal",
+            variable=self.mon_vol_var,
+            command=self.on_monitor_volume_change
+        )
+        self.mon_slider.pack(side="left", fill="x", expand=True, padx=2)
+        self.mon_slider.bind("<ButtonRelease-1>", self.on_monitor_volume_release)
+
+        self.lbl_mon_vol = ttk.Label(mon_row, text=f"{self.monitor_volume}%", font=("Arial", 9, "bold"), width=5)
+        self.lbl_mon_vol.pack(side="right", padx=2)
+
+        # --- Transmit (Afstemmen) & Autotuner & SWR Paneel ---
+        self.tuner_frame = ttk.LabelFrame(main_panel, text=f" Transmit (Afstemmen) & Autotuner & SWR (Max {self.max_swr:.1f}) ", padding=4)
+        self.tuner_frame.pack(fill="x", pady=2)
+        tuner_frame = self.tuner_frame
+
+        self.btn_transmit = tk.Button(
+            tuner_frame,
+            text="TRANSMIT: UIT (Klik om te zenden)",
+            font=("Arial", 9, "bold"),
+            bg="SystemButtonFace",
+            fg="black",
+            height=1,
+            command=self.toggle_transmit
+        )
+        self.btn_transmit.pack(fill="x", pady=1)
+
+        tuner_btn_row = ttk.Frame(tuner_frame)
+        tuner_btn_row.pack(fill="x", pady=1)
+
+        self.btn_tuner_on = tk.Button(tuner_btn_row, text="Tuner AAN", command=self.tuner_on, relief="raised")
+        self.btn_tuner_on.pack(side="left", expand=True, fill="x", padx=2)
+
+        self.btn_tuner_off = tk.Button(tuner_btn_row, text="Tuner UIT", command=self.tuner_off, relief="raised")
+        self.btn_tuner_off.pack(side="left", expand=True, fill="x", padx=2)
+
+        ttk.Button(tuner_btn_row, text="TUNE starten", command=self.start_tune).pack(side="left", expand=True, fill="x", padx=2)
+
+        swr_info_row = ttk.Frame(tuner_frame)
+        swr_info_row.pack(fill="x", pady=1)
+
+        self.lbl_tuner_status = ttk.Label(swr_info_row, text="Tuner: Onbekend | RF Power: --%", font=("Arial", 9, "bold"))
+        self.lbl_tuner_status.pack(side="left", padx=2)
+
+        self.lbl_swr = ttk.Label(swr_info_row, text="SWR: 1.00 (RX)", font=("Arial", 10, "bold"), foreground="green")
+        self.lbl_swr.pack(side="right", padx=2)
+
+        self.btn_reset_swr = ttk.Button(
+            tuner_frame,
+            text="Reset SWR Beveiliging (Herstel RF Power)",
+            command=self.reset_swr_trip,
+            state="disabled"
+        )
+        self.btn_reset_swr.pack(fill="x", pady=(1, 0))
+
+        # --- Ingebouwde Waterfall onderin het hoofdscherm ---
+        wf_container = ttk.Frame(main_panel)
+        wf_container.pack(fill="x", pady=(2, 0))
+        self.wf_panel = WaterfallPanel(wf_container, self)
+
+    # --- TX/RX Lampje (Rood = Zenden, Groen = Gereed/RX, Grijs = Offline) ---
+    def set_tx_indicator(self, state):
+        if state is True:
+            state = "tx"
+        elif state is False:
+            state = "rx" if self.is_connected else "offline"
+
+        if state == self.tx_led_state:
+            return
+        self.tx_led_state = state
+        self.is_tx_active = (state == "tx")
+
+        if not hasattr(self, "tx_led_canvas") or not self.tx_led_canvas.winfo_exists():
+            return
+
+        self.tx_led_canvas.delete("all")
+        if state == "tx":
+            fill_col, outline_col, shine_col = "#ef4444", "#991b1b", "#fca5a5"
+            lbl_txt, lbl_col = "TX (Zenden)", "#dc2626"
+        elif state == "rx":
+            fill_col, outline_col, shine_col = "#22c55e", "#15803d", "#bbf7d0"
+            lbl_txt, lbl_col = "RX (Gereed)", "#16a34a"
+        else:
+            fill_col, outline_col, shine_col = "#9ca3af", "#4b5563", "#e5e7eb"
+            lbl_txt, lbl_col = "Offline", "gray"
+
+        self.tx_led_canvas.create_oval(2, 2, 20, 20, fill=fill_col, outline=outline_col, width=2)
+        self.tx_led_canvas.create_oval(5, 5, 10, 10, fill=shine_col, outline="")
+        self.lbl_tx_led.config(text=lbl_txt, foreground=lbl_col)
+
+    def schedule_tx_indicator(self, state):
+        self.post_ui(self.set_tx_indicator, state)
+
+    # --- Audio Monitor (RX -> Speaker) ---
+    def on_monitor_volume_change(self, val):
+        vol = int(round(float(val)))
+        self.monitor_volume = max(0, min(100, vol))
+        if hasattr(self, "lbl_mon_vol"):
+            self.lbl_mon_vol.config(text=f"{self.monitor_volume}%")
+
+    def on_monitor_volume_release(self, _=None):
+        self.config_data["settings"]["monitor_volume"] = int(self.monitor_volume)
+        try:
+            self.save_config()
+        except Exception:
+            pass
+
+    def resolve_monitor_devices(self):
+        s = self.config_data["settings"]
+        in_sel = s.get("audio_in_device", "")
+        out_sel = s.get("audio_out_device", "")
+        in_devs, out_devs = self.list_audio_devices()
+
+        def match_device(sel, dev_list):
+            if not sel:
+                return None
+            # 1. Exacte match ("ID: Naam")
+            if sel in dev_list and ":" in sel:
+                return int(sel.split(":", 1)[0])
+            # 2. Match op apparaatnaam (voor als Windows ID's hernummert)
+            if ":" in sel:
+                sel_name = sel.split(":", 1)[1].strip()
+                for dev in dev_list:
+                    if ":" in dev and dev.split(":", 1)[1].strip() == sel_name:
+                        return int(dev.split(":", 1)[0])
+                # 3. Terugval op opgeslagen ID als naam niet meer bestaat
+                try:
+                    return int(sel.split(":", 1)[0])
+                except ValueError:
+                    return None
+            return None
+
+        in_id = match_device(in_sel, in_devs)
+        if in_id is None:
+            for dev in in_devs:
+                if "USB AUDIO DEVICE" in dev.upper():
+                    in_id = int(dev.split(":", 1)[0])
+                    break
+            if in_id is None:
+                for dev in in_devs:
+                    if "USB" in dev.upper():
+                        in_id = int(dev.split(":", 1)[0])
+                        break
+            if in_id is None and in_devs:
+                in_id = int(in_devs[0].split(":", 1)[0])
+
+        out_id = match_device(out_sel, out_devs)
+        return in_id, out_id
+
+    def toggle_audio_monitor(self):
+        if not self.monitor_running:
+            self.start_audio_monitor()
+        else:
+            self.stop_audio_monitor()
+
+    def start_audio_monitor(self):
+        if self.monitor_running:
+            return
+        # Zorg dat een eventueel nog uitlopende vorige stream eerst volledig gesloten is
+        if self.monitor_thread is not None and self.monitor_thread.is_alive():
+            self.stop_audio_monitor()
+
+        in_id, out_id = self.resolve_monitor_devices()
+        if in_id is None:
+            messagebox.showerror("Audiofout", "Geen USB audio-ingang gevonden voor de Audio Monitor.")
+            return
+
+        stop_event = threading.Event()
+        self.monitor_stop_event = stop_event
+        self.monitor_running = True
+        if hasattr(self, "btn_monitor"):
+            self.btn_monitor.config(
+                text="Monitor: AAN",
+                bg="#16a34a",
+                fg="white",
+                activebackground="#15803d"
+            )
+        t = threading.Thread(
+            target=self.audio_monitor_worker,
+            args=(in_id, out_id, stop_event),
+            daemon=True
+        )
+        self.monitor_thread = t
+        t.start()
+
+    def stop_audio_monitor(self):
+        self.monitor_running = False
+        if self.monitor_stop_event is not None:
+            self.monitor_stop_event.set()
+        if (
+            self.monitor_thread is not None
+            and self.monitor_thread.is_alive()
+            and self.monitor_thread is not threading.current_thread()
+        ):
+            self.monitor_thread.join(timeout=1.0)
+        self.monitor_thread = None
+        if hasattr(self, "btn_monitor") and self.btn_monitor.winfo_exists():
+            self.btn_monitor.config(text="Monitor: UIT", bg="SystemButtonFace", fg="black")
+
+    def audio_monitor_worker(self, in_id, out_id, stop_event):
+        try:
+            in_info = sd.query_devices(in_id, "input")
+            out_info = sd.query_devices(out_id, "output")
+            in_sr = int(round(in_info.get("default_samplerate") or 44100))
+            out_sr = int(round(out_info.get("default_samplerate") or 44100))
+            out_ch = min(2, max(1, int(out_info.get("max_output_channels", 2))))
+            in_block = max(256, int(round(in_sr * 0.025)))
+            out_block = in_block if in_sr == out_sr else max(256, int(round(in_block * (out_sr / float(in_sr)))))
+
+            with (
+                sd.InputStream(device=in_id, channels=1, samplerate=in_sr, blocksize=in_block, dtype="float32") as in_stream,
+                sd.OutputStream(device=out_id, channels=out_ch, samplerate=out_sr, blocksize=out_block, dtype="float32") as out_stream,
+            ):
+                while not stop_event.is_set() and self.monitor_running:
+                    data, _ = in_stream.read(in_block)
+                    if stop_event.is_set() or not self.monitor_running:
+                        break
+                    mono = data[:, 0]
+
+                    if self.monitor_mute_tx and self.is_tx_active:
+                        gain = 0.0
+                    else:
+                        gain = (self.monitor_volume / 100.0) ** 1.5
+
+                    mono = (mono * gain).astype(np.float32)
+
+                    if in_sr != out_sr:
+                        out_len = out_block
+                        xp = np.linspace(0.0, 1.0, len(mono), endpoint=False)
+                        x = np.linspace(0.0, 1.0, out_len, endpoint=False)
+                        mono = np.interp(x, xp, mono).astype(np.float32)
+
+                    out_buf = np.ascontiguousarray(
+                        np.column_stack((mono, mono)) if out_ch == 2 else mono[:, None],
+                        dtype=np.float32
+                    )
+                    out_stream.write(out_buf)
+        except Exception as e:
+            if not stop_event.is_set():
+                self.monitor_running = False
+                self.post_ui(self._handle_monitor_error, str(e))
+
+    def _handle_monitor_error(self, err_msg):
+        self.stop_audio_monitor()
+        messagebox.showerror("Audio Monitor Fout", f"Kan audio niet doorsturen naar speaker:\n{err_msg}")
+
+    # --- Transmit Aan/Uit-schakelaar (Afstemmen) ---
+    def toggle_transmit(self):
+        if not self.is_connected:
+            messagebox.showwarning("Niet verbonden", "Maak eerst verbinding met de IC-7300MK2.")
+            return
+        if self.swr_tripped and not self.manual_tx_active:
+            self.show_swr_locked_warning()
+            return
+        if not self.manual_tx_active:
+            self.manual_tx_active = True
+            self.send_cmd(b'\x1C\x00', b'\x01')
+            self.set_tx_indicator("tx")
+            self.btn_transmit.config(
+                text="TRANSMIT: ACTIEF (Klik voor RX)",
+                bg="#dc3545",
+                fg="white",
+                activebackground="#c82333"
+            )
+        else:
+            self.manual_tx_active = False
+            self.send_cmd(b'\x1C\x00', b'\x00')
+            self.set_tx_indicator("rx")
+            self.show_transmit_off()
+
+    def show_transmit_off(self):
+        self.btn_transmit.config(text="TRANSMIT: UIT (Klik om te zenden)", bg="SystemButtonFace", fg="black")
+
+    def show_swr_locked_warning(self):
+        messagebox.showwarning(
+            "SWR-beveiliging actief",
+            "Het vermogen staat op 0% omdat de SWR te hoog was.\n\n"
+            "Kies een bruikbare band of controleer de antenne, "
+            "en klik daarna op 'Reset SWR Beveiliging'."
+        )
+
+    # --- RF Power Schuifregelaar functies ---
+    def on_slider_move(self, val):
+        pct = int(round(float(val)))
+        self.lbl_pwr_val.config(text=f"{pct}%")
+
+    def on_slider_release(self, event):
+        self.user_dragging_slider = False
+        if self.swr_tripped:
+            self.show_swr_locked_warning()
+            self.pwr_var.set(0)
+            self.lbl_pwr_val.config(text="0%")
+            return
+        pct = int(round(self.pwr_var.get()))
+        self.set_rf_power_pct(pct)
+
+    def set_rf_power_pct(self, pct):
+        pct = max(0, min(100, pct))
+        raw_val = round((pct / 100.0) * 255)
+        bcd_str = f"{raw_val:04d}"
+        bcd_bytes = bytes([int(bcd_str[0:2], 16), int(bcd_str[2:4], 16)])
+        if raw_val > 0:
+            self.saved_rf_power_bcd = bcd_bytes
+        self.send_cmd(b'\x14\x0A', bcd_bytes)
+
+    def toggle_connection(self):
+        if not self.is_connected:
+            port = self.com_port.strip()
+            baud = int(self.baudrate)
+            try:
+                self.ser = serial.Serial(
+                    port=port,
+                    baudrate=baud,
+                    timeout=0.05,
+                    write_timeout=0.5,
+                    rtscts=False,
+                    dsrdtr=False
+                )
+                self.ser.dtr = False
+                self.ser.rts = False
+                self.conn_stop = threading.Event()
+                self.scope_frames.clear()
+                self.is_connected = True
+                self.set_tx_indicator("rx")
+                self.file_menu.entryconfig(0, label="Ontkoppelen")
+                self.update_window_title()
+                threading.Thread(target=self.serial_reader_loop, args=(self.conn_stop,), daemon=True).start()
+                threading.Thread(target=self.update_loop, args=(self.conn_stop,), daemon=True).start()
+                if self.config_data["settings"].get("auto_scope", True):
+                    self.wf_panel.on_radio_connected()
+            except Exception as e:
+                messagebox.showerror(
+                    "Fout",
+                    f"Kan geen verbinding maken met {port}:\n{str(e)}\n\n"
+                    "Tip: controleer of geen ander programma of tweede venster van PA7RWAssist deze poort al gebruikt."
+                )
+        else:
+            self.wf_panel.on_radio_disconnected()
+            if self.manual_tx_active:
+                self.send_cmd(b'\x1C\x00', b'\x00')
+                self.manual_tx_active = False
+            self.send_cmd(b'\x27\x11', b'\x00')
+            self.close_connection()
+
+    def close_connection(self):
+        """Sluit de poort en zet het scherm op 'niet verbonden' (alleen vanuit de hoofdthread)."""
+        self.conn_stop.set()
+        self.is_connected = False
+        self.manual_tx_active = False
+        self.set_tx_indicator("offline")
+        time.sleep(0.08)
+        if self.ser:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+        self.file_menu.entryconfig(0, label="Verbinden")
+        self.update_window_title()
+        self.show_transmit_off()
+        self.lbl_current_freq.config(text="00.000.000 Hz")
+        self.lbl_current_mode.config(text="Huidige modus: ONBEKEND")
+        self.lbl_smeter.config(text="S-Meter: S0")
+        self.smeter_bar["value"] = 0
+        self.lbl_tuner_status.config(text="Tuner: Niet verbonden | RF Power: --%")
+        self.lbl_swr.config(text="SWR: Niet verbonden", foreground="gray")
+        self.btn_tuner_on.config(bg="SystemButtonFace", fg="black")
+        self.btn_tuner_off.config(bg="SystemButtonFace", fg="black")
+
+    def handle_connection_lost(self, stop_event, err_msg):
+        """De seriële poort viel onverwacht weg, bijvoorbeeld door een losse USB-kabel."""
+        if stop_event is not self.conn_stop or stop_event.is_set():
+            return
+        was_tx = self.is_tx_active or self.manual_tx_active
+        self.wf_panel.on_radio_disconnected()
+        self.close_connection()
+        msg = f"De verbinding met de radio op {self.com_port} is weggevallen."
+        if was_tx:
+            msg += "\n\nLET OP: de radio was aan het zenden! Controleer de radio en stop het zenden daar zelf."
+        msg += f"\n\nControleer de USB-kabel en kies daarna File > Verbinden.\n\n({err_msg})"
+        messagebox.showerror("Verbinding verbroken", msg)
+
+    def serial_reader_loop(self, stop_event):
+        """Centrale CI-V lezer: routeert 27 00 scope-pakketten naar de waterfall en andere antwoorden naar send_cmd."""
+        buf = bytearray()
+        ser = self.ser
+        while not stop_event.is_set():
+            try:
+                waiting = ser.in_waiting
+                chunk = ser.read(waiting if waiting > 0 else 1)
+            except Exception as e:
+                if not stop_event.is_set():
+                    self.post_ui(self.handle_connection_lost, stop_event, str(e))
+                break
+            if not chunk:
+                continue
+
+            buf.extend(chunk)
+            while True:
+                end_idx = buf.find(b'\xFD')
+                if end_idx == -1:
+                    break
+                raw = bytes(buf[:end_idx + 1])
+                del buf[:end_idx + 1]
+
+                start_idx = raw.rfind(b'\xFE\xFE')
+                if start_idx == -1:
+                    continue
+                frame = raw[start_idx:]
+                if len(frame) < 6:
+                    continue
+
+                # Negeer echo van onze eigen uitgaande commando's
+                if frame[3] == CONTROLLER_ADDRESS:
+                    continue
+
+                if frame[4] == 0x27 and len(frame) >= 7 and frame[5] == 0x00:
+                    self.scope_frames.append(frame)
+                else:
+                    try:
+                        self.civ_resp_queue.put_nowait(frame)
+                    except queue.Full:
+                        try:
+                            self.civ_resp_queue.get_nowait()
+                        except queue.Empty:
+                            pass
+                        try:
+                            self.civ_resp_queue.put_nowait(frame)
+                        except queue.Full:
+                            pass
+
+    def send_cmd(self, cmd, data=b''):
+        if not self.is_connected or not self.ser or not self.ser.is_open:
+            return None
+        if self.swr_tripped and self.is_tx_command(cmd, data):
+            return None
+        stop_event = self.conn_stop
+        frame = b'\xFE\xFE' + bytes([self.radio_address, CONTROLLER_ADDRESS]) + cmd + data + b'\xFD'
+        with self.cmd_lock:
+            while not self.civ_resp_queue.empty():
+                try:
+                    self.civ_resp_queue.get_nowait()
+                except queue.Empty:
+                    break
+            try:
+                with self.ser_lock:
+                    self.ser.write(frame)
+                if self.is_tx_command(cmd, data):
+                    self.tx_started.set()
+                if cmd == b'\x1C\x00' and data in (b'\x00', b'\x01'):
+                    self.schedule_tx_indicator("tx" if data == b'\x01' else "rx")
+            except serial.SerialTimeoutException:
+                return None
+            except Exception as e:
+                self.post_ui(self.handle_connection_lost, stop_event, str(e))
+                return None
+
+            deadline = time.monotonic() + 0.25
+            collected = b''
+            while time.monotonic() < deadline:
+                rem = max(0.005, deadline - time.monotonic())
+                try:
+                    resp = self.civ_resp_queue.get(timeout=min(0.05, rem))
+                    collected += resp
+                    if len(resp) >= 6 and (resp[4] == cmd[0] or resp[4] in (0xFB, 0xFA)):
+                        return collected
+                except queue.Empty:
+                    if collected:
+                        return collected
+            return collected or None
+
+    @staticmethod
+    def is_tx_command(cmd, data):
+        """True voor commando's die de zender starten: PTT aan, tunen en CW-tekst (behalve CW-stop)."""
+        return (
+            (cmd == b'\x1C\x00' and data == b'\x01')
+            or (cmd == b'\x1C\x01' and data == b'\x02')
+            or (cmd == b'\x17' and data != b'\xFF')
+        )
+
+    def tuner_on(self):
+        self.send_cmd(b'\x1C\x01', b'\x01')
+
+    def tuner_off(self):
+        self.send_cmd(b'\x1C\x01', b'\x00')
+
+    def start_tune(self):
+        if self.swr_tripped:
+            self.show_swr_locked_warning()
+            return
+        self.send_cmd(b'\x1C\x01', b'\x02')
+
+    def trigger_swr_protection(self, swr_val):
+        """Zet het vermogen op 0 en stop met zenden. Draait in de achtergrondthread, dus zonder Tkinter."""
+        with self.swr_lock:
+            self.tripped_swr_val = max(self.tripped_swr_val, swr_val) if self.swr_tripped else swr_val
+            self.swr_tripped = True
+            self.manual_tx_active = False
+            self.send_cmd(b'\x14\x0A', b'\x00\x00')
+            self.send_cmd(b'\x17', b'\xFF')
+            self.send_cmd(b'\x1C\x00', b'\x00')
+        self.post_ui(self.show_swr_trip)
+
+    def show_swr_trip(self):
+        if not self.swr_tripped or not self.is_connected:
+            return
+        self.show_transmit_off()
+        self.pwr_var.set(0)
+        self.lbl_pwr_val.config(text="0%")
+        self.btn_reset_swr.config(state="normal")
+        self.lbl_swr.config(
+            text=f"ALARM SWR: {self.tripped_swr_val:.2f} (> {self.max_swr:.1f}) -> 0%!",
+            foreground="red"
+        )
+
+    def reset_swr_trip(self):
+        if not self.is_connected:
+            messagebox.showwarning("Niet verbonden", "Maak eerst verbinding met de radio om het vermogen te herstellen.")
+            return
+        with self.swr_lock:
+            self.swr_tripped = False
+            self.tripped_swr_val = 0.0
+            self.has_measured_swr = False
+            self.current_swr_val = 1.0
+            self.send_cmd(b'\x14\x0A', self.saved_rf_power_bcd)
+        self.btn_reset_swr.config(state="disabled")
+        self.lbl_swr.config(text="SWR: nog niet gemeten (Gereset)", foreground="green")
+
+    def raw_to_smeter(self, raw_val):
+        if raw_val <= 120:
+            s_punt = round((raw_val / 120.0) * 9)
+            return f"S{s_punt}"
+        else:
+            db_over = round(((raw_val - 120) / 121.0) * 60)
+            return f"S9+{db_over}dB"
+
+    def raw_to_swr(self, raw_val):
+        if raw_val <= 48:
+            return 1.0 + (raw_val / 48.0) * 0.5
+        elif raw_val <= 80:
+            return 1.5 + ((raw_val - 48) / 32.0) * 0.5
+        elif raw_val <= 120:
+            return 2.0 + ((raw_val - 80) / 40.0) * 1.0
+        else:
+            return 3.0 + ((raw_val - 120) / 30.0) * 1.0
+
+    def select_band(self, freq_hz):
+        self.freq_entry.delete(0, tk.END)
+        self.freq_entry.insert(0, str(freq_hz))
+        self.set_frequency()
+        huidige_modus = self.lbl_current_mode.cget("text")
+        if "LSB" in huidige_modus or "USB" in huidige_modus:
+            is_data = "-D" in huidige_modus
+            is_60m = 5_000_000 <= freq_hz < 5_500_000
+            # Digitale modi (zoals FT8) en de 60m-band gebruiken USB, ook onder 10 MHz
+            if is_data:
+                nieuwe_modus = "USB-D"
+            elif freq_hz < 10_000_000 and not is_60m:
+                nieuwe_modus = "LSB"
+            else:
+                nieuwe_modus = "USB"
+            time.sleep(0.06)
+            self.set_mode(nieuwe_modus)
+
+    def draw_vfo_knob(self):
+        import math
+        self.vfo_canvas.delete("all")
+        self.vfo_canvas.create_oval(3, 3, 57, 57, fill="#2b2b2b", outline="#555555", width=2)
+        self.vfo_canvas.create_oval(8, 8, 52, 52, fill="#3c3f41", outline="#1e1e1e", width=1)
+        cx, cy, r = 30, 30, 14
+        rad = math.radians(self.vfo_angle)
+        dx = cx + r * math.cos(rad)
+        dy = cy + r * math.sin(rad)
+        self.vfo_canvas.create_oval(dx - 4, dy - 4, dx + 4, dy + 4, fill="#d9d9d9", outline="#111111", width=1)
+
+    def set_vfo_step(self, step_hz, label):
+        self.vfo_step = step_hz
+        self.lbl_vfo_step.config(text=f"VFO Stap: {label} (Scroll of sleep knop)")
+
+    def step_vfo(self, direction):
+        self.current_freq_hz = max(30000, min(74800000, self.current_freq_hz + direction * self.vfo_step))
+        self.vfo_angle = (self.vfo_angle + direction * 18) % 360
+        self.draw_vfo_knob()
+        self.lbl_current_freq.config(text=f"{self.current_freq_hz / 1_000_000:.6f} MHz")
+        self.freq_entry.delete(0, tk.END)
+        self.freq_entry.insert(0, str(self.current_freq_hz))
+        self.set_frequency()
+
+    def on_vfo_wheel(self, event):
+        direction = 1 if event.delta > 0 else -1
+        self.step_vfo(direction)
+
+    def on_vfo_drag(self, event):
+        import math
+        new_angle = math.degrees(math.atan2(event.y - 30, event.x - 30))
+        diff = (new_angle - self.vfo_angle + 180) % 360 - 180
+        if abs(diff) >= 12:
+            direction = 1 if diff > 0 else -1
+            self.vfo_angle = new_angle
+            self.step_vfo(direction)
+
+    def set_frequency(self):
+        try:
+            freq_hz = int(self.freq_entry.get())
+            self.current_freq_hz = freq_hz
+            freq_str = f"{freq_hz:010d}"
+            bcd = bytes([
+                int(freq_str[8:10], 16),
+                int(freq_str[6:8], 16),
+                int(freq_str[4:6], 16),
+                int(freq_str[2:4], 16),
+                int(freq_str[0:2], 16)
+            ])
+            self.send_cmd(b'\x05', bcd)
+        except ValueError:
+            messagebox.showwarning("Invoerfout", "Voer een geldige frequentie in Hz in (bijv. 7074000).")
+
+    def open_cw_terminal(self):
+        if hasattr(self, "cw_win") and self.cw_win.win.winfo_exists():
+            self.cw_win.win.lift()
+        else:
+            self.cw_win = CWTerminalWindow(self)
+
+    def open_rtty_terminal(self):
+        if hasattr(self, "rtty_win") and self.rtty_win.win.winfo_exists():
+            self.rtty_win.win.lift()
+        else:
+            self.rtty_win = RTTYTerminalWindow(self)
+
+    def set_mode(self, mode_name):
+        if mode_name in MODES:
+            self.send_cmd(b'\x06', MODES[mode_name])
+            time.sleep(0.06)
+            if mode_name.endswith("-D"):
+                self.send_cmd(b'\x1A\x06', b'\x01\x01')
+            else:
+                self.send_cmd(b'\x1A\x06', b'\x00\x00')
+            if mode_name in ["RTTY", "RTTY-R"]:
+                self.open_rtty_terminal()
+            elif mode_name in ["CW", "CW-R"]:
+                self.open_cw_terminal()
+
+    def on_app_close(self):
+        self.stop_audio_monitor()
+        if self.is_connected:
+            try:
+                self.send_cmd(b'\x27\x11', b'\x00')
+                if self.manual_tx_active:
+                    self.send_cmd(b'\x1C\x00', b'\x00')
+            except Exception:
+                pass
+        self.conn_stop.set()
+        self.is_connected = False
+        self.wf_panel.on_close()
+        if hasattr(self, "cw_win") and self.cw_win.win.winfo_exists():
+            try:
+                self.cw_win.on_close()
+            except Exception:
+                pass
+        if hasattr(self, "rtty_win") and self.rtty_win.win.winfo_exists():
+            try:
+                self.rtty_win.on_close()
+            except Exception:
+                pass
+        time.sleep(0.08)
+        if self.ser and self.ser.is_open:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+        self.root.destroy()
+
+    def query_bytes(self, cmd, count):
+        """Vraag een waarde op en geef de databytes na het commando terug, of None zonder geldig antwoord."""
+        res = self.send_cmd(cmd)
+        if not res:
+            return None
+        header = b'\xFE\xFE' + bytes([CONTROLLER_ADDRESS, self.radio_address]) + cmd
+        idx = res.find(header)
+        start = idx + len(header)
+        if idx == -1 or len(res) < start + count + 1:
+            return None
+        return res[start:start + count]
+
+    def query_bcd(self, cmd):
+        data = self.query_bytes(cmd, 2)
+        try:
+            return int(data.hex()) if data else None
+        except ValueError:
+            return None
+
+    def query_status(self, stop_event):
+        """Lees de radio uit (achtergrondthread). Het scherm wordt via post_ui bijgewerkt."""
+        ptt = self.query_bytes(b'\x1C\x00', 1)
+        is_tx = self.manual_tx_active or ptt == b'\x01'
+
+        raw_swr = self.query_bcd(b'\x15\x12')
+        if raw_swr is not None and (is_tx or raw_swr > 0):
+            is_tx = True
+            swr_val = self.raw_to_swr(raw_swr)
+            self.current_swr_val = swr_val
+            self.has_measured_swr = True
+            if swr_val > self.max_swr:
+                self.trigger_swr_protection(swr_val)
+                return True
+            self.post_ui(self.show_tx_swr, stop_event, swr_val)
+
+        if is_tx:
+            self.post_ui(self.show_polled_tx_state, stop_event, "tx")
+            return True
+
+        status = {}
+        with self.swr_lock:
+            pwr = self.query_bytes(b'\x14\x0A', 2)
+            try:
+                raw_pwr = int(pwr.hex()) if pwr else None
+            except ValueError:
+                raw_pwr = None
+            if raw_pwr:
+                if self.swr_tripped:
+                    # Vermogen hoort op 0 te blijven tot de gebruiker zelf reset
+                    self.send_cmd(b'\x14\x0A', b'\x00\x00')
+                    raw_pwr = 0
+                else:
+                    self.saved_rf_power_bcd = pwr
+        status["power"] = raw_pwr
+        status["tuner"] = self.query_bytes(b'\x1C\x01', 1)
+        status["freq"] = self.query_bytes(b'\x03', 5)
+        status["mode"] = self.query_bytes(b'\x04', 1)
+        status["data_mode"] = self.query_bytes(b'\x1A\x06', 1)
+        status["smeter"] = self.query_bcd(b'\x15\x02')
+        self.post_ui(self.show_rx_status, stop_event, status)
+        return False
+
+    def show_polled_tx_state(self, stop_event, state):
+        if not stop_event.is_set():
+            self.set_tx_indicator(state)
+
+    def show_tx_swr(self, stop_event, swr_val):
+        if stop_event.is_set() or self.swr_tripped:
+            return
+        kleur = "orange" if swr_val > 2.0 else "green"
+        self.lbl_swr.config(text=f"SWR: {swr_val:.2f} (TX)", foreground=kleur)
+
+    def show_rx_status(self, stop_event, status):
+        if stop_event.is_set():
+            return
+        if not self.manual_tx_active:
+            self.set_tx_indicator("rx")
+
+        pwr_pct = "--"
+        if status["power"] is not None:
+            pwr_pct = round((status["power"] / 255) * 100)
+            if not self.user_dragging_slider:
+                self.pwr_var.set(pwr_pct)
+                self.lbl_pwr_val.config(text=f"{pwr_pct}%")
+
+        tuner = status["tuner"]
+        tuner_txt = {0x00: "UIT", 0x01: "AAN", 0x02: "BEZIG MET TUNEN..."}.get(tuner[0] if tuner else None, "Onbekend")
+        self.lbl_tuner_status.config(text=f"Tuner: {tuner_txt} | RF Power: {pwr_pct}%")
+        self.btn_tuner_on.config(bg="SystemButtonFace", fg="black")
+        self.btn_tuner_off.config(bg="SystemButtonFace", fg="black")
+        if tuner_txt in ["AAN", "BEZIG MET TUNEN..."]:
+            self.btn_tuner_on.config(bg="#28a745", fg="white", activebackground="#218838")
+        elif tuner_txt == "UIT":
+            self.btn_tuner_off.config(bg="#dc3545", fg="white", activebackground="#c82333")
+
+        if self.swr_tripped:
+            self.show_swr_trip()
+        elif self.has_measured_swr:
+            kleur = "orange" if self.current_swr_val > 2.0 else "green"
+            self.lbl_swr.config(text=f"SWR: {self.current_swr_val:.2f} (RX)", foreground=kleur)
+        else:
+            self.lbl_swr.config(text="SWR: nog niet gemeten", foreground="green")
+
+        if status["freq"]:
+            try:
+                self.current_freq_hz = int(status["freq"][::-1].hex())
+                self.lbl_current_freq.config(text=f"{self.current_freq_hz / 1_000_000:.6f} MHz")
+            except ValueError:
+                pass
+
+        if status["mode"]:
+            mode_byte = status["mode"][0]
+            mode_name = REVERSE_MODES.get(mode_byte, f"Onbekend ({hex(mode_byte)})")
+            if status["data_mode"] == b'\x01' and mode_name in ["LSB", "USB", "AM", "FM"]:
+                mode_name += "-D"
+            self.lbl_current_mode.config(text=f"Huidige modus: {mode_name}")
+
+        if status["smeter"] is not None:
+            self.lbl_smeter.config(text=f"S-Meter: {self.raw_to_smeter(status['smeter'])}")
+            self.smeter_bar["value"] = min(241, status["smeter"])
+
+    def update_loop(self, stop_event):
+        while not stop_event.is_set():
+            is_tx = self.query_status(stop_event)
+            # Tijdens RX rustig uitlezen, maar direct doorgaan zodra het programma zelf gaat zenden
+            deadline = time.monotonic() + (0.1 if is_tx else 1.0)
+            while time.monotonic() < deadline and not stop_event.wait(0.05):
+                if self.tx_started.is_set():
+                    self.tx_started.clear()
+                    break
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = IC7300mk2ControlApp(root)
+    root.mainloop()

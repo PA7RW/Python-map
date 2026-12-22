@@ -533,7 +533,7 @@ class RTTYTerminalWindow:
             time.sleep(0.05)
 
         except Exception as e:
-            self.win.after(0, lambda: messagebox.showerror("FSK TX Fout", f"Fout bij zenden op {com_poort}:\n{str(e)}"))
+            self.win.after(0, lambda err=str(e): messagebox.showerror("FSK TX Fout", f"Fout bij zenden op {com_poort}:\n{err}"))
         finally:
             # Schakel PTT uit via CI-V
             if self.app.is_connected:
@@ -594,7 +594,7 @@ class RTTYTerminalWindow:
                     stream.write(audio_wave[i:i+1024].reshape(-1, 1))
 
         except Exception as e:
-            self.win.after(0, lambda: messagebox.showerror("TX Fout", str(e)))
+            self.win.after(0, lambda err=str(e): messagebox.showerror("TX Fout", err))
         finally:
             if self.app.is_connected:
                 self.app.send_cmd(b'\x1C\x00', b'\x00')
@@ -755,7 +755,14 @@ class RTTYTerminalWindow:
 
         except Exception as e:
             self.is_decoding = False
-            self.win.after(0, lambda: messagebox.showerror("RTTY Audiofout", str(e)))
+            self.win.after(0, self.handle_decode_error, str(e))
+
+    def handle_decode_error(self, err_msg):
+        if not self.win.winfo_exists():
+            return
+        self.is_decoding = False
+        self.btn_decode.config(text="Start RTTY Decoder", bg="#28a745")
+        messagebox.showerror("RTTY Audiofout", err_msg, parent=self.win)
 
     def update_tune_ui(self, offset, m_lvl, s_lvl):
         self.lbl_pitch.config(text=f"Mark/Space: 2125 / 2295 Hz | Offset: {offset:+d} Hz")
