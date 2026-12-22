@@ -1,0 +1,24 @@
+# Een tag zoals v3.09 bouwt PA7RWAssist.exe en zet hem als download op GitHub
+name: Release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15.2"
+      - run: python -m pip install -r requirements.txt
+      - name: Bouw en test de exe
+        shell: pwsh
+        run: ./build_exe.ps1 -Version $env:GITHUB_REF_NAME.TrimStart("v") -Python python
+      - name: Zet de exe online
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME dist/PA7RWAssist.exe --verify-tag --title "PA7RWAssist $env:GITHUB_REF_NAME" --notes "Download PA7RWAssist.exe en zet hem in een eigen map."
