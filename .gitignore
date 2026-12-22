@@ -14,3 +14,7 @@ cw_decoder_1_03.py
 cw_decoder_1_04.py
 cw_decoder_1_05.py
 
+
+# Persoonlijk: QRZ-sleutel en logbook horen niet op GitHub
+qrz_key.dat
+logbook.db*
