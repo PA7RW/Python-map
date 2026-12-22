@@ -24,6 +24,5 @@ Wil je de radio juist in de ingebouwde RTTY-stand laten staan (zodat je het inge
 Welke van de twee wil je gebruiken:
 • Optie 1 (USB-D voor AFSK): Dan pas ik één regeltje in PA7RW_assistent_2.01.py aan zodat de knop RTTY je radio op USB-D zet en het RTTY-venster opent.
 • Optie 2 (Echte RTTY-stand via FSK): Laat dan even weten welke tweede COM-poort je IC-7300mk2 in Windows Apparaatbeheer heeft gekregen (en of RTTY Keying op DTR of RTS staat), dan bouw ik echte FSK-sleuteling in rtty_terminal_1_01.py.
-AI-reacties kunnen fouten bevatten. Meer informatie
 
 optie 2; serial port B (COM3)

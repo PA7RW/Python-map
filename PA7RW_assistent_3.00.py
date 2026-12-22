@@ -98,7 +98,10 @@ class IC7300mk2ControlApp:
         self.create_widgets()
         self.apply_config_to_ui()
         self.update_window_title()
-        self.root.geometry("540x890")
+        self.root.update_idletasks()
+        win_w = max(545, self.root.winfo_reqwidth())
+        win_h = self.root.winfo_reqheight()
+        self.root.geometry(f"{win_w}x{win_h}")
         self.root.resizable(False, False)
         self.root.protocol("WM_DELETE_WINDOW", self.on_app_close)
         # Verbind automatisch met de radio bij opstarten na 200 ms indien ingeschakeld
@@ -320,16 +323,16 @@ class IC7300mk2ControlApp:
 
     def create_widgets(self):
         main_panel = ttk.Frame(self.root)
-        main_panel.pack(fill="both", expand=True, padx=8, pady=4)
+        main_panel.pack(fill="both", expand=True, padx=8, pady=3)
 
         # --- Frequentie Paneel ---
-        freq_frame = ttk.LabelFrame(main_panel, text=" Frequentie (Hz) ", padding=6)
+        freq_frame = ttk.LabelFrame(main_panel, text=" Frequentie (Hz) ", padding=4)
         freq_frame.pack(fill="x", pady=2)
 
         freq_top_row = ttk.Frame(freq_frame)
         freq_top_row.pack(fill="x", pady=1)
 
-        self.lbl_current_freq = ttk.Label(freq_top_row, text="00.000.000 Hz", font=("Arial", 15, "bold"))
+        self.lbl_current_freq = ttk.Label(freq_top_row, text="00.000.000 Hz", font=("Arial", 14, "bold"))
         self.lbl_current_freq.pack(side="left", padx=4)
 
         btn_set_freq = ttk.Button(freq_top_row, text="Instellen", command=self.set_frequency)
@@ -341,7 +344,7 @@ class IC7300mk2ControlApp:
 
         # --- Live S-Meter (RX) ---
         smeter_frame = ttk.Frame(freq_frame)
-        smeter_frame.pack(fill="x", pady=(4, 0))
+        smeter_frame.pack(fill="x", pady=(2, 0))
 
         self.lbl_smeter = ttk.Label(smeter_frame, text="S-Meter: S0", font=("Arial", 9, "bold"), width=18)
         self.lbl_smeter.pack(side="left", padx=4)
@@ -351,10 +354,10 @@ class IC7300mk2ControlApp:
 
         # --- VFO Draaiknop & Stapgrootte ---
         vfo_frame = ttk.Frame(freq_frame)
-        vfo_frame.pack(fill="x", pady=(4, 1))
+        vfo_frame.pack(fill="x", pady=(3, 1))
 
-        self.vfo_canvas = tk.Canvas(vfo_frame, width=70, height=70, highlightthickness=0)
-        self.vfo_canvas.pack(side="left", padx=8)
+        self.vfo_canvas = tk.Canvas(vfo_frame, width=60, height=60, highlightthickness=0)
+        self.vfo_canvas.pack(side="left", padx=6)
         self.draw_vfo_knob()
 
         self.vfo_canvas.bind("<MouseWheel>", self.on_vfo_wheel)
@@ -364,7 +367,7 @@ class IC7300mk2ControlApp:
         step_box.pack(side="left", fill="both", expand=True, padx=4)
 
         self.lbl_vfo_step = ttk.Label(step_box, text="VFO Stap: 100 Hz (Scroll of sleep knop)", font=("Arial", 9, "bold"))
-        self.lbl_vfo_step.pack(anchor="w", pady=(1, 3))
+        self.lbl_vfo_step.pack(anchor="w", pady=(0, 2))
 
         step_btn_row = ttk.Frame(step_box)
         step_btn_row.pack(fill="x")
@@ -376,26 +379,26 @@ class IC7300mk2ControlApp:
                 command=lambda v=s_val, lbl=s_label: self.set_vfo_step(v, lbl)
             ).pack(side="left", expand=True, fill="x", padx=2)
 
-        # --- Modus Paneel (zonder decoder-knoppen; die staan in File) ---
-        mode_frame = ttk.LabelFrame(main_panel, text=" Modus ", padding=6)
+        # --- Modus Paneel (1 rij van 8 knoppen; decoders staan in File) ---
+        mode_frame = ttk.LabelFrame(main_panel, text=" Modus ", padding=4)
         mode_frame.pack(fill="x", pady=2)
 
-        self.lbl_current_mode = ttk.Label(mode_frame, text="Huidige modus: ONBEKEND", font=("Arial", 9, "italic"))
-        self.lbl_current_mode.pack(pady=1)
+        mode_top = ttk.Frame(mode_frame)
+        mode_top.pack(fill="x")
+        self.lbl_current_mode = ttk.Label(mode_top, text="Huidige modus: ONBEKEND", font=("Arial", 9, "italic"))
+        self.lbl_current_mode.pack(pady=(0, 2))
 
         btn_buttons_frame = ttk.Frame(mode_frame)
-        btn_buttons_frame.pack(fill="x", pady=2)
+        btn_buttons_frame.pack(fill="x", pady=1)
 
         modes_list = ["LSB", "USB", "CW", "RTTY", "LSB-D", "USB-D", "AM", "FM"]
-        for i, m in enumerate(modes_list):
-            rij = i // 4
-            kolom = i % 4
-            btn = ttk.Button(btn_buttons_frame, text=m, command=lambda mode=m: self.set_mode(mode))
-            btn.grid(row=rij, column=kolom, padx=2, pady=2, sticky="ew")
+        for kolom, m in enumerate(modes_list):
+            btn = ttk.Button(btn_buttons_frame, text=m, width=6, command=lambda mode=m: self.set_mode(mode))
+            btn.grid(row=0, column=kolom, padx=1, pady=1, sticky="ew")
             btn_buttons_frame.columnconfigure(kolom, weight=1)
 
-        # --- Snelle Band-knoppen Paneel ---
-        band_frame = ttk.LabelFrame(main_panel, text=" Snelle Bandkeuze ", padding=6)
+        # --- Snelle Band-knoppen Paneel (1 rij van 10 knoppen) ---
+        band_frame = ttk.LabelFrame(main_panel, text=" Snelle Bandkeuze ", padding=4)
         band_frame.pack(fill="x", pady=2)
 
         band_btn_frame = ttk.Frame(band_frame)
@@ -405,19 +408,18 @@ class IC7300mk2ControlApp:
             ("160m", 1840000), ("80m", 3573000), ("60m", 5357000), ("40m", 7074000), ("30m", 10136000),
             ("20m", 14074000), ("17m", 18100000), ("15m", 21074000), ("12m", 24915000), ("10m", 28074000),
         ]
-        for i, (naam, freq) in enumerate(banden_lijst):
-            rij = i // 5
-            kolom = i % 5
+        for kolom, (naam, freq) in enumerate(banden_lijst):
             btn = ttk.Button(
                 band_btn_frame,
                 text=naam,
+                width=4,
                 command=lambda f=freq: self.select_band(f)
             )
-            btn.grid(row=rij, column=kolom, padx=2, pady=2, sticky="ew")
+            btn.grid(row=0, column=kolom, padx=1, pady=1, sticky="ew")
             band_btn_frame.columnconfigure(kolom, weight=1)
 
         # --- RF Power Schuifregelaar Paneel ---
-        pwr_frame = ttk.LabelFrame(main_panel, text=" RF Zendvermogen (0% - 100%) ", padding=6)
+        pwr_frame = ttk.LabelFrame(main_panel, text=" RF Zendvermogen (0% - 100%) ", padding=4)
         pwr_frame.pack(fill="x", pady=2)
 
         pwr_row = ttk.Frame(pwr_frame)
@@ -440,7 +442,7 @@ class IC7300mk2ControlApp:
         self.lbl_pwr_val.pack(side="right", padx=4)
 
         # --- Transmit (Afstemmen) & Autotuner & SWR Paneel ---
-        self.tuner_frame = ttk.LabelFrame(main_panel, text=f" Transmit (Afstemmen) & Autotuner & SWR (Max {self.max_swr:.1f}) ", padding=6)
+        self.tuner_frame = ttk.LabelFrame(main_panel, text=f" Transmit (Afstemmen) & Autotuner & SWR (Max {self.max_swr:.1f}) ", padding=4)
         self.tuner_frame.pack(fill="x", pady=2)
         tuner_frame = self.tuner_frame
 
@@ -453,10 +455,10 @@ class IC7300mk2ControlApp:
             height=1,
             command=self.toggle_transmit
         )
-        self.btn_transmit.pack(fill="x", pady=2)
+        self.btn_transmit.pack(fill="x", pady=1)
 
         tuner_btn_row = ttk.Frame(tuner_frame)
-        tuner_btn_row.pack(fill="x", pady=2)
+        tuner_btn_row.pack(fill="x", pady=1)
 
         self.btn_tuner_on = tk.Button(tuner_btn_row, text="Tuner AAN", command=self.tuner_on, relief="raised")
         self.btn_tuner_on.pack(side="left", expand=True, fill="x", padx=2)
@@ -467,12 +469,12 @@ class IC7300mk2ControlApp:
         ttk.Button(tuner_btn_row, text="TUNE starten", command=self.start_tune).pack(side="left", expand=True, fill="x", padx=2)
 
         swr_info_row = ttk.Frame(tuner_frame)
-        swr_info_row.pack(fill="x", pady=2)
+        swr_info_row.pack(fill="x", pady=1)
 
         self.lbl_tuner_status = ttk.Label(swr_info_row, text="Tuner: Onbekend | RF Power: --%", font=("Arial", 9, "bold"))
         self.lbl_tuner_status.pack(side="left", padx=2)
 
-        self.lbl_swr = ttk.Label(swr_info_row, text="SWR: 1.00 (RX)", font=("Arial", 11, "bold"), foreground="green")
+        self.lbl_swr = ttk.Label(swr_info_row, text="SWR: 1.00 (RX)", font=("Arial", 10, "bold"), foreground="green")
         self.lbl_swr.pack(side="right", padx=2)
 
         self.btn_reset_swr = ttk.Button(
@@ -481,7 +483,7 @@ class IC7300mk2ControlApp:
             command=self.reset_swr_trip,
             state="disabled"
         )
-        self.btn_reset_swr.pack(fill="x", pady=(2, 0))
+        self.btn_reset_swr.pack(fill="x", pady=(1, 0))
 
         # --- Ingebouwde Waterfall onderin het hoofdscherm ---
         wf_container = ttk.Frame(main_panel)
@@ -557,7 +559,11 @@ class IC7300mk2ControlApp:
                 if self.config_data["settings"].get("auto_scope", True):
                     self.wf_panel.on_radio_connected()
             except Exception as e:
-                messagebox.showerror("Fout", f"Kan geen verbinding maken met {port}:\n{str(e)}")
+                messagebox.showerror(
+                    "Fout",
+                    f"Kan geen verbinding maken met {port}:\n{str(e)}\n\n"
+                    "Tip: controleer of geen ander programma of tweede venster van PA7RWAssist deze poort al gebruikt."
+                )
         else:
             self.wf_panel.on_radio_disconnected()
             if self.manual_tx_active:
@@ -720,13 +726,13 @@ class IC7300mk2ControlApp:
     def draw_vfo_knob(self):
         import math
         self.vfo_canvas.delete("all")
-        self.vfo_canvas.create_oval(4, 4, 66, 66, fill="#2b2b2b", outline="#555555", width=3)
-        self.vfo_canvas.create_oval(9, 9, 61, 61, fill="#3c3f41", outline="#1e1e1e", width=1)
-        cx, cy, r = 35, 35, 17
+        self.vfo_canvas.create_oval(3, 3, 57, 57, fill="#2b2b2b", outline="#555555", width=2)
+        self.vfo_canvas.create_oval(8, 8, 52, 52, fill="#3c3f41", outline="#1e1e1e", width=1)
+        cx, cy, r = 30, 30, 14
         rad = math.radians(self.vfo_angle)
         dx = cx + r * math.cos(rad)
         dy = cy + r * math.sin(rad)
-        self.vfo_canvas.create_oval(dx - 5, dy - 5, dx + 5, dy + 5, fill="#d9d9d9", outline="#111111", width=1)
+        self.vfo_canvas.create_oval(dx - 4, dy - 4, dx + 4, dy + 4, fill="#d9d9d9", outline="#111111", width=1)
 
     def set_vfo_step(self, step_hz, label):
         self.vfo_step = step_hz
@@ -747,7 +753,7 @@ class IC7300mk2ControlApp:
 
     def on_vfo_drag(self, event):
         import math
-        new_angle = math.degrees(math.atan2(event.y - 35, event.x - 35))
+        new_angle = math.degrees(math.atan2(event.y - 30, event.x - 30))
         diff = (new_angle - self.vfo_angle + 180) % 360 - 180
         if abs(diff) >= 12:
             direction = 1 if diff > 0 else -1
@@ -959,7 +965,10 @@ class IC7300mk2ControlApp:
 
     def update_loop(self):
         while self.is_connected:
-            is_tx = self.query_status()
+            try:
+                is_tx = self.query_status()
+            except tk.TclError:
+                break
             time.sleep(0.1 if is_tx else 1.0)
 
 

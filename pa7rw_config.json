@@ -6,7 +6,12 @@
     "max_swr": 2.8,
     "auto_connect": true,
     "auto_scope": true,
-    "default_wf_source": "Radio RF Scope (CI-V)"
+    "default_wf_source": "Radio RF Scope (CI-V)",
+    "audio_in_device": "1: Microphone (USB Audio Device)",
+    "audio_out_device": "7: Speakers (USB Audio and HID)",
+    "monitor_volume": 50,
+    "monitor_mute_tx": false,
+    "monitor_auto_start": true
   },
   "station": {
     "callsign": "PA7RW",

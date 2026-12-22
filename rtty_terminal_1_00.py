@@ -44,7 +44,7 @@ class RTTYTerminalWindow:
         self.app = app
         self.win = tk.Toplevel(app.root)
         self.win.title("PA7RW RTTY Decoder & N1MM-stijl Schrijver (45.45 Baud / 170 Hz)")
-        self.win.geometry("740x710")
+        self.win.geometry("740x745")
         self.win.protocol("WM_DELETE_WINDOW", self.on_close)
 
         self.is_decoding = False
@@ -142,7 +142,7 @@ class RTTYTerminalWindow:
         self.txt_rx.bind("<ButtonRelease-1>", self.on_rx_click)
 
         # --- N1MM-stijl Callsign, Contest-vinkje & Macro's ---
-        tx_frame = ttk.LabelFrame(self.win, text=" RTTY Writer (N1MM-stijl F1-F8 & Free Speech AFSK TX) ", padding=8)
+        tx_frame = ttk.LabelFrame(self.win, text=" RTTY Writer (N1MM-stijl F1-F12 & Free Speech AFSK TX) ", padding=8)
         tx_frame.pack(fill="x", padx=10, pady=5)
 
         top_tx_row = ttk.Frame(tx_frame)
@@ -179,7 +179,7 @@ class RTTYTerminalWindow:
         self.nr_spin = ttk.Spinbox(call_row, from_=1, to=9999, width=5, textvariable=self.serial_nr_var, state="disabled")
         self.nr_spin.pack(side="left")
 
-        # 8 N1MM F1-F8 Macro-knoppen
+        # 12 N1MM F1-F12 Macro-knoppen
         self.macro_frame = ttk.Frame(tx_frame)
         self.macro_frame.pack(fill="x", pady=4)
         self.macros = self.load_macros()
@@ -200,7 +200,7 @@ class RTTYTerminalWindow:
         ttk.Button(send_row, text="Zend RTTY (Enter)", command=self.send_from_entry).pack(side="right")
 
     def bind_function_keys(self):
-        for i in range(8):
+        for i in range(len(self.macros)):
             self.win.bind(f"<F{i+1}>", lambda e, idx=i: self.trigger_macro(idx, self.macros[idx][1]))
 
     def refresh_audio_devices(self):
@@ -280,19 +280,28 @@ class RTTYTerminalWindow:
     def load_macros(self):
         default_macros = [
             ["F1 CQ", "\r\nCQ CQ DE PA7RW PA7RW K\r\n"],
-            ["F2 Exch", "\r\n{CALL} 599 {NR} {NR} BK\r\n"],
+            ["F2 Exch", "\r\n{CALL} 599 {NR} {NR} de PA7RW BK\r\n"],
             ["F3 TU", "\r\n{CALL} TU DE PA7RW QRZ?\r\n"],
             ["F4 MyCall", "DE PA7RW PA7RW "],
             ["F5 HisCall", "{CALL} "],
             ["F6 QTH/Naam", "\r\n{CALL} DE PA7RW NAME ROB QTH HEERHUGOWAARD HW? BK\r\n"],
             ["F7 AGN?", "\r\nAGN? AGN? K\r\n"],
-            ["F8 73 SK", "\r\n{CALL} DE PA7RW TNX FER RTTY QSO 73 SK\r\n"]
+            ["F8 73 SK", "\r\n{CALL} DE PA7RW TNX FER RTTY QSO 73 SK\r\n"],
+            ["F9 leeg", ""],
+            ["F10 leeg", ""],
+            ["F11 leeg", ""],
+            ["F12 leeg", ""],
         ]
         macro_path = os.path.join(get_base_dir(), "rtty_macros.json")
         if os.path.exists(macro_path):
             try:
                 with open(macro_path, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    loaded = json.load(f)
+                if isinstance(loaded, list):
+                    macros = [list(item) for item in loaded[:12]]
+                    while len(macros) < 12:
+                        macros.append(default_macros[len(macros)])
+                    return macros
             except Exception:
                 pass
         return default_macros
@@ -330,28 +339,48 @@ class RTTYTerminalWindow:
             self.macro_buttons[0].config(text=orig_lbl)
 
     def edit_macros_dialog(self):
+        if hasattr(self, "macro_dlg") and self.macro_dlg.winfo_exists():
+            self.macro_dlg.lift()
+            return
         dlg = tk.Toplevel(self.win)
-        dlg.title("RTTY Macro's Bewerken (F1-F8)")
-        dlg.geometry("540x360")
+        dlg.title("RTTY Macro's Bewerken (F1 - F12)")
+        dlg.geometry("640x430")
+        dlg.transient(self.win)
+        dlg.grab_set()
+        self.macro_dlg = dlg
         entries = []
-        for idx, (lbl, txt) in enumerate(self.macros):
-            row = ttk.Frame(dlg)
-            row.pack(fill="x", padx=10, pady=3)
-            e_lbl = ttk.Entry(row, width=14)
+
+        ttk.Label(
+            dlg,
+            text="Gebruik {CALL} voor tegenstation, {NR} voor contest-volgnummer en \\n voor nieuwe regel.",
+            font=("Arial", 9, "italic")
+        ).pack(pady=6)
+
+        grid_frame = ttk.Frame(dlg, padding=10)
+        grid_frame.pack(fill="both", expand=True)
+
+        for i, (lbl, txt) in enumerate(self.macros):
+            e_lbl = ttk.Entry(grid_frame, width=15)
             e_lbl.insert(0, lbl)
-            e_lbl.pack(side="left", padx=(0, 5))
-            e_txt = ttk.Entry(row)
+            e_lbl.grid(row=i, column=0, padx=4, pady=3)
+
+            e_txt = ttk.Entry(grid_frame, width=58)
             e_txt.insert(0, txt.replace("\r", "").replace("\n", "\\n"))
-            e_txt.pack(side="left", fill="x", expand=True)
+            e_txt.grid(row=i, column=1, padx=4, pady=3, sticky="ew")
+            grid_frame.columnconfigure(1, weight=1)
             entries.append((e_lbl, e_txt))
 
         def save_and_close():
-                self.macros = [[l.get(), t.get().replace("\\n", "\r\n")] for l, t in entries]
-                self.save_macros()
-                self.rebuild_macro_buttons()
-                dlg.destroy()
+            self.macros = [
+                [e_l.get().strip() or f"F{i+1}", e_t.get().replace("\\n", "\r\n")]
+                for i, (e_l, e_t) in enumerate(entries)
+            ]
+            self.save_macros()
+            self.rebuild_macro_buttons()
+            self.bind_function_keys()
+            dlg.destroy()
 
-        ttk.Button(dlg, text="Opslaan", command=save_and_close).pack(pady=10)
+        ttk.Button(dlg, text="Opslaan & Sluiten", command=save_and_close).pack(pady=8)
 
     def trigger_macro(self, idx, template):
         call = self.dx_call_var.get().strip().upper()
@@ -360,6 +389,9 @@ class RTTYTerminalWindow:
         if idx == 0 and call:
             msg = f"\r\n{call} DE PA7RW K\r\n"
             self.send_rtty_text(msg)
+            return
+
+        if not template.strip():
             return
 
         if self.contest_mode_var.get():

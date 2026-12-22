@@ -1,6 +1,7 @@
 
 @echo off
-cd /d "C:\Users\Rob\Desktop\Python map"
-start "" ".venv\Scripts\pythonw.exe" "PA7RW_ assistent_3.00.py"
+cd /d "%~dp0"
+"C:\Users\Rob\Desktop\Python map\.venv\Scripts\python.exe" "PA7RW_assistent_3.01.py"
+
 
 

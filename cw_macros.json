@@ -1,11 +1,11 @@
 [
   [
     "F1 CQ",
-    "CQ CQ DE PA7RW PA7RW K "
+    "CQ CQ de PA7RW PA7RW K "
   ],
   [
     "F2 Exch",
-    "{CALL} 599 {NR} BK "
+    "{CALL} 599 {NR}  DE PA7RW"
   ],
   [
     "F3 TU",
@@ -30,21 +30,21 @@
   [
     "F8 73 SK",
     "{CALL} DE PA7RW TNX FER QSO 73 SK "
-  ]
+  ],
   [
-    "F9 empty",
-    "-- "
-  ]
+    "F9 station info",
+    "{CALL} DE PA7RW = rig IC73TTmk2 = antenna SIGMA HF80X multi vertical = PA max 100watt = ALL INFO QRZ.COM = HW ABT UR RIG? = {CALL} DE PA7RW  "
+  ],
   [
-    "F10 empty",
-    "-- "
-  ]
+    "F10 wheather",
+    "{CALL} DE PA7RW = wx SUNNY/RAINY/CLOUDY = TEMP ABT 8DGR C = ALL INFO QRZ.COM = NOW QRU = TNX FER FB QSO ES HPE TO CUAGN = GD DX 73 {CALL} DE PA7RW"
+  ],
   [
-    "F11 empty",
-    "-- "
-  ]
+    "F11 leeg",
+    "empty "
+  ],
   [
-    "F12 empty",
-    "-- "
+    "F12 CQ RBN",
+    "CQ CQ RBN DE PA7RW PA7RW "
   ]
 ]
