@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head><meta charset="UTF-8"><title>Figuur maken</title></head>
+<body>
+<!-- Maakt de 3D-figuur voor het voorbeeldfilmpje. Alleen nodig als de vorm van lichaam, hoofd of haar verandert:
+     start Start_Workout.bat, open /tools/figuur_maken.html en zet de regel in index.html op de plek van FIGURE_DATA. -->
+<p id="status">Bezig...</p>
+<textarea id="result" rows="10" cols="80"></textarea>
+<script>
+async function start() {
+const page = await (await fetch('../index.html')).text();
+const demo = page.slice(page.indexOf('const Demo = '), page.indexOf('// ===== Einde voorbeeldfilmpje'));
+const { add, dot, norm, mix, smooth, TORSO, SHOULDER, HIP, THIGH, SHIN, UPPER_ARM, FOREARM, HEAD, ARM_DIR, REST_SHOULDER, HAIR_ROOT, HAIR_STEP } =
+  new Function(`const FIGURE_DATA = []; ${demo}; return Demo.kit;`)();
+
+// --- Vorm van het lichaam in ruststand: afstand tot het oppervlak, vloeiend samengevoegd ---
+const join = (a, b, k) => { const h = Math.max(k - Math.abs(a - b), 0) / k; return Math.min(a, b) - h * h * k / 4; };
+const blob = (x, y, z, c, r) => {
+  const a = (x - c[0]) / r[0], b = (y - c[1]) / r[1], d = (z - c[2]) / r[2];
+  const k0 = Math.sqrt(a * a + b * b + d * d), e = a / r[0], f = b / r[1], g = d / r[2], k1 = Math.sqrt(e * e + f * f + g * g);
+  return k1 < 1e-6 ? -r[0] : k0 * (k0 - 1) / k1;
+};
+const limb = (x, y, z, a, b, ra, rb) => {
+  const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+  const t = Math.min(1, Math.max(0, ((x - a[0]) * dx + (y - a[1]) * dy + (z - a[2]) * dz) / (dx * dx + dy * dy + dz * dz)));
+  const ex = x - a[0] - dx * t, ey = y - a[1] - dy * t, ez = z - a[2] - dz * t;
+  return Math.sqrt(ex * ex + ey * ey + ez * ez) - ra - (rb - ra) * t;
+};
+const onArm = (t, y = 0, z = 0) => [REST_SHOULDER[0] + ARM_DIR[0] * t - ARM_DIR[1] * y, REST_SHOULDER[1] + ARM_DIR[1] * t + ARM_DIR[0] * y, z];
+const A = [onArm(0), onArm(0.12), onArm(0.28), onArm(0.35, 0, 0), onArm(0.54), onArm(0.585), onArm(0.62), onArm(0.56, 0, 0.012), onArm(0.6, -0.0, 0.04)];
+
+function bodyShape(px, y, z) {
+  const x = Math.abs(px);
+  let d = blob(x, y, z, [0, 0.0, 0], [0.148, 0.115, 0.1]);
+  d = join(d, blob(x, y, z, [0.068, -0.045, -0.045], [0.082, 0.085, 0.08]), 0.05);
+  d = join(d, blob(x, y, z, [0, 0.17, 0.004], [0.106, 0.16, 0.078]), 0.07);
+  d = join(d, blob(x, y, z, [0, 0.34, -0.004], [0.128, 0.15, 0.094]), 0.07);
+  d = join(d, blob(x, y, z, [0.055, 0.345, 0.05], [0.068, 0.06, 0.055]), 0.06);
+  d = join(d, limb(x, y, z, [0, 0.45, -0.012], [0.13, 0.468, -0.008], 0.052, 0.046), 0.05);
+  d = join(d, limb(x, y, z, [0, 0.46, -0.014], [0, 0.6, 0.004], 0.047, 0.043), 0.045);
+  // been
+  let leg = limb(x, y, z, [0.09, -0.03, 0.002], [HIP, -0.4, 0.004], 0.09, 0.05);
+  leg = join(leg, blob(x, y, z, [0.1, -0.17, 0.018], [0.072, 0.17, 0.07]), 0.04);
+  leg = join(leg, limb(x, y, z, [HIP, -0.42, 0.004], [HIP, -0.84, -0.004], 0.047, 0.032), 0.035);
+  leg = join(leg, blob(x, y, z, [HIP, -0.54, -0.016], [0.049, 0.115, 0.05]), 0.035);
+  d = join(d, leg, 0.045);
+  // schoen
+  let shoe = limb(x, y, z, [HIP, -0.876, -0.036], [HIP + 0.012, -0.886, 0.125], 0.043, 0.034);
+  shoe = join(shoe, limb(x, y, z, [HIP, -0.82, -0.012], [HIP, -0.87, 0.02], 0.041, 0.044), 0.03);
+  d = join(d, shoe, 0.012);
+  // arm en hand
+  let arm = limb(x, y, z, A[0], A[2], 0.046, 0.037);
+  arm = join(arm, blob(x, y, z, A[0], [0.05, 0.05, 0.05]), 0.03);
+  arm = join(arm, limb(x, y, z, A[2], A[4], 0.038, 0.026), 0.03);
+  arm = join(arm, blob(x, y, z, A[3], [0.05, 0.043, 0.04]), 0.03);
+  let hand = limb(x, y, z, A[4], A[5], 0.022, 0.026);
+  hand = join(hand, limb(x, y, z, A[5], A[6], 0.024, 0.016), 0.02);
+  hand = join(hand, limb(x, y, z, A[7], A[8], 0.011, 0.009), 0.012);
+  return join(join(d, arm, 0.04), hand, 0.012);
+}
+
+function headShape(px, py, pz) {
+  const x = Math.abs(px), y = py - HEAD[1], z = pz - HEAD[2];
+  let d = blob(x, y, z, [0, 0.03, -0.012], [0.079, 0.092, 0.096]);
+  d = join(d, blob(x, y, z, [0, -0.02, 0.024], [0.066, 0.078, 0.066]), 0.03);
+  d = join(d, limb(x, y, z, [0, -0.06, 0.036], [0, -0.09, 0.058], 0.04, 0.019), 0.035);
+  d = join(d, blob(x, y, z, [0.036, -0.022, 0.058], [0.027, 0.022, 0.026]), 0.025);
+  d = Math.max(d, -blob(x, y, z, [0.034, 0.006, 0.108], [0.022, 0.012, 0.022]) - 0.004);
+  d = join(d, limb(x, y, z, [0, 0.008, 0.088], [0, -0.024, 0.103], 0.006, 0.0085), 0.016);
+  d = join(d, blob(x, y, z, [0, -0.047, 0.086], [0.021, 0.0065, 0.011]), 0.006);
+  d = join(d, blob(x, y, z, [0, -0.056, 0.084], [0.018, 0.0075, 0.012]), 0.006);
+  return join(d, blob(x, y, z, [0.076, -0.004, -0.012], [0.009, 0.024, 0.015]), 0.01);
+}
+
+function hairShape(px, py, pz) {
+  const side = px < 0 ? -1 : 1, x = Math.abs(px), y = py - HEAD[1], z = pz - HEAD[2];
+  let d = blob(x, y, z, [0, 0.034, -0.02], [0.097, 0.106, 0.110]);
+  d = -join(-d, blob(x, y, z, [0, -0.05, 0.105], [0.068, 0.118, 0.1]), 0.012);
+  // scheiding met zijwaarts vallende lokken over het voorhoofd
+  d = join(d, limb(px, y, z, [0.02, 0.102, 0.034], [-0.07, 0.05, 0.054], 0.019, 0.018), 0.035);
+  d = join(d, limb(px, y, z, [0.026, 0.102, 0.034], [0.074, 0.05, 0.05], 0.018, 0.018), 0.035);
+  // lang golvend haar op de rug
+  const s = Math.min(1, Math.max(0, -y / 0.42)), wave = Math.sin(y * 34) * 0.011 * s, comb = Math.cos(px * 95 + y * 14) * 0.006 * s;
+  d = join(d, blob(x + wave * 0.9, y, z + 0.082 + s * 0.05 + wave * 0.7 + comb, [0, -0.15, 0], [0.1 - 0.022 * s, 0.27, 0.04]), 0.04);
+  // lokken langs het gezicht
+  const sway = Math.sin(y * 30 + side) * 0.0045;
+  d = join(d, limb(x + sway, y, z - sway, [0.077, 0.05, 0.036], [0.088, -0.06, 0.028], 0.019, 0.02), 0.035);
+  return join(d, limb(x + sway, y, z - sway, [0.088, -0.06, 0.028], [0.082, -0.21, 0.044], 0.02, 0.006), 0.03);
+}
+
+// --- Gewichten: welk bot trekt hoeveel aan een punt ---
+// Rond een gewricht gaat het gewicht van bot a via het halve bot j naar bot b
+function around(distance, width, a, j, b) {
+  const t = Math.min(1, Math.max(-1, distance / width)), s = smooth(Math.abs(t));
+  return t < 0 ? [[a, s], [j, 1 - s]] : [[j, 1 - s], [b, s]];
+}
+const scale = (list, f) => list.map(([bone, w]) => [bone, w * f]);
+const ramp = (v, from, to) => smooth(Math.min(1, Math.max(0, (v - from) / (to - from))));
+
+function bodyWeights([px, y, z]) {
+  const x = Math.abs(px), base = px >= 0 ? 2 : 12;
+  const along = (x - REST_SHOULDER[0]) * ARM_DIR[0] + (y - REST_SHOULDER[1]) * ARM_DIR[1];
+  const off = Math.hypot(x - REST_SHOULDER[0] - ARM_DIR[0] * along, y - REST_SHOULDER[1] - ARM_DIR[1] * along, z);
+  const isArm = y > 0.02 ? ramp(off, 0.105, 0.068) * ramp(along, -0.07, -0.02) : 0;
+  let arm = [];
+  if (isArm) {
+    if (along < 0.15) arm = around(along - 0.01, 0.075, 0, base + 5, base + 6);
+    else if (along < 0.42) arm = around(along - UPPER_ARM, 0.055, base + 6, base + 7, base + 8);
+    else { const t = ramp(along, 0.525, 0.56); arm = [[base + 8, 1 - t], [base + 9, t]]; }
+  }
+  let rest;
+  if (y > 0.2) { const t = ramp(y, 0.52, 0.6); rest = [[0, 1 - t], [1, t]]; }
+  else if (y > -0.25) rest = around(-y - 0.035, 0.1, 0, base, base + 1);
+  else if (y > -0.7) rest = around(-y - THIGH, 0.075, base + 1, base + 2, base + 3);
+  else { const t = ramp(-y, 0.8, 0.85); rest = [[base + 3, 1 - t], [base + 4, t]]; }
+  return [...scale(arm, isArm), ...scale(rest, 1 - isArm)];
+}
+
+function hairWeights([px, py, pz]) {
+  const y = py - HEAD[1], z = pz - HEAD[2];
+  if (z > 0 && y < 0.05) { const t = ramp(-y, -0.03, 0.05); return [[1, 1 - t], [px > 0 ? 25 : 26, t]]; }
+  const s = (HAIR_ROOT[1] - py) / HAIR_STEP + 0.3;  // 0 = haarwortel, daarna één bot per stap
+  const i = Math.min(3, Math.max(0, Math.floor(s))), t = smooth(Math.min(1, Math.max(0, s - i))), bone = [1, 22, 23, 24];
+  return i === 3 ? [[24, 1]] : [[bone[i], 1 - t], [bone[i + 1], t]];
+}
+
+// Maak een net van driehoeken om de vorm ('surface nets'). Blokken ver van het oppervlak slaan we over.
+function makeMesh(shape, low, high, cell, weigh) {
+  const B = 6, size = low.map((v, i) => Math.ceil((high[i] - v) / cell / B) * B + 1), [nx, ny, nz] = size;
+  const grid = new Float32Array(nx * ny * nz).fill(1), id = (i, j, k) => i + nx * (j + ny * k), at = (i, axis) => low[axis] + i * cell;
+  for (let bk = 0; bk < nz; bk += B) for (let bj = 0; bj < ny; bj += B) for (let bi = 0; bi < nx; bi += B) {
+    const middle = shape(at(bi + B / 2, 0), at(bj + B / 2, 1), at(bk + B / 2, 2)), isFar = Math.abs(middle) > B * cell * 0.9 + 0.045;
+    for (let k = bk; k < Math.min(nz, bk + B); k++) for (let j = bj; j < Math.min(ny, bj + B); j++) for (let i = bi; i < Math.min(nx, bi + B); i++) {
+      grid[id(i, j, k)] = isFar ? middle : shape(at(i, 0), at(j, 1), at(k, 2));
+    }
+  }
+  const number = new Int32Array(nx * ny * nz).fill(-1), data = [], index = [], e = cell * 0.4;
+  const corners = [0, 1, 2, 3, 4, 5, 6, 7].map(c => [c & 1, c >> 1 & 1, c >> 2]), steps = corners.map(c => id(c[0], c[1], c[2])), v = new Float32Array(8);
+  const edges = [];
+  for (let a = 0; a < 8; a++) for (const bit of [1, 2, 4]) if (!(a & bit)) edges.push([a, a | bit]);
+  for (let k = 0; k < nz - 1; k++) for (let j = 0; j < ny - 1; j++) for (let i = 0; i < nx - 1; i++) {
+    const first = id(i, j, k);
+    let inside = 0;
+    for (let c = 0; c < 8; c++) { v[c] = grid[first + steps[c]]; if (v[c] < 0) inside++; }
+    if (inside === 0 || inside === 8) continue;
+    let sum = [0, 0, 0], count = 0;
+    for (const [a, b] of edges) if (v[a] < 0 !== v[b] < 0) { sum = add(sum, mix(corners[a], corners[b], v[a] / (v[a] - v[b]))); count++; }
+    const p = [at(i + sum[0] / count, 0), at(j + sum[1] / count, 1), at(k + sum[2] / count, 2)];
+    const n = norm([
+      shape(p[0] + e, p[1], p[2]) - shape(p[0] - e, p[1], p[2]), shape(p[0], p[1] + e, p[2]) - shape(p[0], p[1] - e, p[2]),
+      shape(p[0], p[1], p[2] + e) - shape(p[0], p[1], p[2] - e)
+    ]);
+    const w = weigh(p).filter(b => b[1] > 0.002).sort((a, b) => b[1] - a[1]).slice(0, 4), total = w.reduce((t, b) => t + b[1], 0);
+    while (w.length < 4) w.push([0, 0]);
+    number[id(i, j, k)] = data.length / 14;
+    data.push(...p, ...n, ...w.map(b => b[0]), ...w.map(b => b[1] / total));
+  }
+  const quad = (a, b, c, d, isFlipped) => {
+    if (a < 0 || b < 0 || c < 0 || d < 0) return;
+    index.push(...(isFlipped ? [a, c, b, a, d, c] : [a, b, c, a, c, d]));
+  };
+  for (let k = 1; k < nz - 1; k++) for (let j = 1; j < ny - 1; j++) for (let i = 1; i < nx - 1; i++) {
+    const here = grid[id(i, j, k)] < 0;
+    if (here !== grid[id(i + 1, j, k)] < 0) quad(number[id(i, j - 1, k - 1)], number[id(i, j, k - 1)], number[id(i, j, k)], number[id(i, j - 1, k)], !here);
+    if (here !== grid[id(i, j + 1, k)] < 0) quad(number[id(i - 1, j, k - 1)], number[id(i - 1, j, k)], number[id(i, j, k)], number[id(i, j, k - 1)], !here);
+    if (here !== grid[id(i, j, k + 1)] < 0) quad(number[id(i - 1, j - 1, k)], number[id(i, j - 1, k)], number[id(i, j, k)], number[id(i - 1, j, k)], !here);
+  }
+  return { data, index };
+}
+
+function makeFigure() {
+  const around1 = (v, d) => v.map((c, i) => c + d[i]);
+  return [
+    makeMesh(bodyShape, [-0.76, -0.94, -0.16], [0.76, 0.63, 0.2], 0.0128, bodyWeights),
+    makeMesh(headShape, around1(HEAD, [-0.11, -0.13, -0.13]), around1(HEAD, [0.11, 0.15, 0.14]), 0.0062, () => [[1, 1]]),
+    makeMesh(hairShape, around1(HEAD, [-0.15, -0.46, -0.22]), around1(HEAD, [0.15, 0.17, 0.13]), 0.0095, hairWeights)
+  ].map(pack);
+}
+
+
+// Zet de punten om naar 20 bytes per stuk; zie getMeshes in index.html
+function pack({ data, index }) {
+  const count = data.length / 14, low = [0, 1, 2].map(a => Infinity), high = low.map(v => -v);
+  for (let i = 0; i < count; i++) for (let a = 0; a < 3; a++) {
+    low[a] = Math.min(low[a], data[i * 14 + a]);
+    high[a] = Math.max(high[a], data[i * 14 + a]);
+  }
+  const view = new DataView(new ArrayBuffer(count * 20));
+  for (let i = 0; i < count; i++) {
+    const v = data.slice(i * 14, i * 14 + 14), at = i * 20;
+    for (let a = 0; a < 3; a++) {
+      view.setUint16(at + a * 2, Math.round((v[a] - low[a]) / (high[a] - low[a]) * 65535), true);
+      view.setInt8(at + 8 + a, Math.round(v[3 + a] * 127));
+    }
+    // De gewichten moeten samen precies 255 zijn, anders verschuift het punt
+    const weights = v.slice(10).map(w => Math.round(w * 255));
+    weights[0] += 255 - weights.reduce((sum, w) => sum + w, 0);
+    for (let a = 0; a < 4; a++) {
+      view.setUint8(at + 12 + a, v[6 + a]);
+      view.setUint8(at + 16 + a, weights[a]);
+    }
+  }
+  const text = buffer => { let out = ''; for (const byte of new Uint8Array(buffer)) out += String.fromCharCode(byte); return btoa(out); };
+  const short = list => list.map(v => +v.toFixed(5));
+  return { low: short(low), high: short(high), points: text(view.buffer), index: text(new Uint16Array(index).buffer) };
+}
+
+const result = `const FIGURE_DATA = ${JSON.stringify(makeFigure())};`;
+document.getElementById('result').value = result;
+document.getElementById('status').innerText = `Klaar: ${Math.round(result.length / 1024)} kB`;
+if (window.onFigure) window.onFigure(result);
+}
+start();
+</script>
+</body>
+</html>

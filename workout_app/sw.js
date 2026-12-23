@@ -1,5 +1,5 @@
 // Service Worker voor offline ondersteuning op mobiel (Samsung)
-const CACHE_NAME = 'mil-calisthenics-v1';
+const CACHE_NAME = 'mil-calisthenics-v3';
 const ASSETS = [
   './',
   './index.html',
