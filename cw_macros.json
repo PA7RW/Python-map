@@ -1,19 +1,19 @@
 [
   [
     "F1 CQ",
-    "CQ CQ de PA7RW PA7RW K "
+    "CQ CQ de {MYCALL} {MYCALL} K "
   ],
   [
     "F2 Exch",
-    "{CALL} 599 {NR}  DE PA7RW"
+    "{CALL} 599 {NR}  DE {MYCALL}"
   ],
   [
     "F3 TU",
-    "TU DE PA7RW QRZ? "
+    "TU DE {MYCALL} QRZ? "
   ],
   [
     "F4 MyCall",
-    "PA7RW "
+    "{MYCALL} "
   ],
   [
     "F5 HisCall",
@@ -21,7 +21,7 @@
   ],
   [
     "F6 QTH/Naam",
-    "{CALL} DE PA7RW NAME ROB QTH HEERHUGOWAARD HW? BK "
+    "{CALL} DE {MYCALL} NAME {NAME} QTH {QTH} HW? BK "
   ],
   [
     "F7 AGN?",
@@ -29,15 +29,15 @@
   ],
   [
     "F8 73 SK",
-    "{CALL} DE PA7RW TNX FER QSO 73 SK "
+    "{CALL} DE {MYCALL} TNX FER QSO 73 SK "
   ],
   [
     "F9 station info",
-    "{CALL} DE PA7RW = rig IC73TTmk2 = antenna SIGMA HF80X multi vertical = PA max 100watt = ALL INFO QRZ.COM = HW ABT UR RIG? = {CALL} DE PA7RW  "
+    "{CALL} DE {MYCALL} = rig IC73TTmk2 = antenna SIGMA HF80X multi vertical = PA max 100watt = ALL INFO QRZ.COM = HW ABT UR RIG? = {CALL} DE {MYCALL}  "
   ],
   [
     "F10 wheather",
-    "{CALL} DE PA7RW = wx SUNNY/RAINY/CLOUDY = TEMP ABT 8DGR C = ALL INFO QRZ.COM = NOW QRU = TNX FER FB QSO ES HPE TO CUAGN = GD DX 73 {CALL} DE PA7RW"
+    "{CALL} DE {MYCALL} = wx SUNNY/RAINY/CLOUDY = TEMP ABT 8DGR C = ALL INFO QRZ.COM = NOW QRU = TNX FER FB QSO ES HPE TO CUAGN = GD DX 73 {CALL} DE {MYCALL}"
   ],
   [
     "F11 leeg",
@@ -45,6 +45,6 @@
   ],
   [
     "F12 CQ RBN",
-    "CQ CQ RBN DE PA7RW PA7RW "
+    "CQ CQ RBN DE {MYCALL} {MYCALL} rigtest"
   ]
 ]
