@@ -9,7 +9,14 @@
     "monitor_auto_start": true,
     "qrz_auto_upload": true,
     "jtsync_mode": "auto",
+    "log_import": true,
+    "wsjt_log_since": "",
     "varac_log_since": "20261222183410",
+    "update_check": true,
+    "update_skipped": "",
+    "dashboard_enabled": true,
+    "dashboard_host": "127.0.0.1",
+    "dashboard_port": 12061,
     "com_port": "COM4",
     "baudrate": "115200",
     "civ_address": "B6",
@@ -60,7 +67,8 @@
         "radio_audio_out": "",
         "fsk_port": ""
       }
-    }
+    },
+    "setup_done": true
   },
   "station": {
     "callsign": "PA7RW",
