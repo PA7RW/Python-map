@@ -6,7 +6,7 @@ $source = "PA7RW_assistent_$Version.py"
 if (-not (Select-String -Path $source -SimpleMatch "APP_VERSION = `"$Version`"" -Quiet)) {
     throw "APP_VERSION in $source is niet $Version"
 }
-& $Python -m PyInstaller --noconfirm --clean --onefile --windowed --name PA7RWAssist --log-level WARN $source
+& $Python -m PyInstaller --noconfirm --clean --onefile --windowed --name PA7RWAssist --icon pa7rwassist.ico --add-data "pa7rwassist.ico;." --log-level WARN $source
 if ($LASTEXITCODE -ne 0) { throw "PyInstaller is mislukt" }
 $test = Start-Process "dist\PA7RWAssist.exe" -ArgumentList "--self-test" -Wait -PassThru
 if ($test.ExitCode -ne 0) { throw "PA7RWAssist.exe start niet (code $($test.ExitCode))" }
